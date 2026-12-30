@@ -76,13 +76,16 @@ struct Runtime {
 
 impl Runtime {
     fn new(dir: PathBuf, settings: &Map<String, Value>, host: Arc<dyn ws::Host>) -> Self {
-        let tokens = state::load_json(&dir.join("tokens.json")).unwrap_or_default();
+        let tokens = Arc::new(Mutex::new(
+            state::load_json(&dir.join("tokens.json")).unwrap_or_default(),
+        ));
         let cfg = Settings::from_map(settings);
         let api = api::SoulbeetClient::new(&cfg.url_lan, &cfg.url_public);
+        api.set_token_store(tokens.clone(), dir.join("tokens.json"));
         Self {
             dir,
             cfg: RwLock::new(cfg),
-            tokens: Arc::new(Mutex::new(tokens)),
+            tokens,
             speaker: Mutex::new(None),
             api: Arc::new(api),
             orders: Arc::new(ws::OrderRegistry::new()),
@@ -194,6 +197,7 @@ mod tests {
             username: username.into(),
             user_id: "u-1".into(),
             exp_at: 0,
+            password: None,
         };
         {
             let mut tokens = rt.tokens.lock().unwrap();

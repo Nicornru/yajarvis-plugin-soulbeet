@@ -13,6 +13,9 @@ pub struct Creds {
     pub user_id: String,
     /// Unix-время истечения JWT, секунды.
     pub exp_at: i64,
+    /// Пароль Soulbeet (только у привязок, для авто-релогина; в логи не попадает).
+    #[serde(default)]
+    pub password: Option<String>,
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -77,6 +80,7 @@ mod tests {
             username: username.into(),
             user_id: "u-1".into(),
             exp_at: 1_900_000_000,
+            password: None,
         }
     }
 
@@ -85,7 +89,9 @@ mod tests {
         let path = temp_path("roundtrip");
         let mut tokens = Tokens::default();
         tokens.default = Some(creds("jwt-default", "owner"));
-        tokens.bound.insert("vp-alice".into(), creds("jwt-alice", "alice"));
+        let mut alice = creds("jwt-alice", "alice");
+        alice.password = Some("pw-alice".into());
+        tokens.bound.insert("vp-alice".into(), alice);
 
         save_json_atomic(&path, &tokens).unwrap();
         assert!(path.is_file());
@@ -107,6 +113,7 @@ mod tests {
         let alice = loaded.bound.get("vp-alice").expect("bound creds");
         assert_eq!(alice.auth_token, "jwt-alice");
         assert_eq!(alice.username, "alice");
+        assert_eq!(alice.password.as_deref(), Some("pw-alice"));
 
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }

@@ -566,6 +566,7 @@ mod tests {
             username: "owner".into(),
             user_id: "u-1".into(),
             exp_at: 0,
+            password: None,
         }
     }
 

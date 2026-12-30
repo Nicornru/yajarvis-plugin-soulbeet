@@ -508,8 +508,9 @@ async fn bind_user(rt: &Runtime, step: &str, value: &str) -> Value {
             }
             let result = tokio::time::timeout(ACTION_TIMEOUT, rt.api.login(&login, password)).await;
             match result {
-                Ok(Ok(creds)) => {
+                Ok(Ok(mut creds)) => {
                     rt.panel.take_pending(KEY);
+                    creds.password = Some(password.to_string());
                     let username = one_line(&creds.username, 60);
                     let user_id_resp = one_line(&creds.user_id, 40);
                     let save_res = {
@@ -978,6 +979,7 @@ mod tests {
             username: username.into(),
             user_id: user_id.into(),
             exp_at: 0,
+            password: None,
         }
     }
 
@@ -1270,6 +1272,7 @@ mod tests {
         assert_eq!(alice.username, "alice");
         assert_eq!(alice.auth_token, "jwt-alice-new");
         assert_eq!(alice.renewal_secret.as_deref(), Some("ren-secret-1"));
+        assert_eq!(alice.password.as_deref(), Some("SECRET-PW-1"));
         assert!(saved.bound.get("vp-bob").is_none());
         assert_eq!(rt.tokens.lock().unwrap().bound.get("vp-alice").unwrap().user_id, "u-alice");
     }

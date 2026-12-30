@@ -1,13 +1,14 @@
 //! HTTP-клиент Soulbeet: только Bearer (cookie не отправляются — cookie имеет приоритет
 //! над Bearer на сервере и ломает схему), продление токена, failover LAN→public.
-use crate::state::Creds;
+use crate::state::{save_json_atomic, Creds, Tokens};
 use base64::Engine;
 use reqwest::header::{HeaderMap, SET_COOKIE};
 use reqwest::Method;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::sync::RwLock;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 const CONNECT_TIMEOUT_SECS: u64 = 3;
@@ -16,6 +17,8 @@ const TIMEOUT_SECS: u64 = 25;
 #[derive(Debug, Clone, PartialEq)]
 pub enum ApiError {
     Auth { username: String },
+    /// Авто-релогин привязки не удался (пароль сменили на сервере и т.п.).
+    Relogin { username: String, reason: String },
     Server { code: u16, message: String },
     Net(String),
     Url(String),
@@ -25,9 +28,14 @@ impl std::fmt::Display for ApiError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             ApiError::Auth { username } if !username.is_empty() => {
-                write!(f, "Soulbeet: пользователя {username} нужно перепривязать (401)")
+                write!(f, "Soulbeet: пользователя {username} нужно перепривязать — привяжите заново (401)")
             }
-            ApiError::Auth { .. } => write!(f, "нужна повторная привязка Soulbeet (401)"),
+            ApiError::Auth { .. } => write!(f, "нужна повторная привязка Soulbeet — привяжите заново (401)"),
+            ApiError::Relogin { username, reason } if !username.is_empty() => write!(
+                f,
+                "Soulbeet: привяжите заново пользователя {username} ({reason})"
+            ),
+            ApiError::Relogin { reason, .. } => write!(f, "Soulbeet: привяжите заново ({reason})"),
             ApiError::Server { code, message } => write!(f, "Soulbeet HTTP {code}: {message}"),
             ApiError::Net(m) => write!(f, "нет связи с Soulbeet: {m}"),
             ApiError::Url(m) => write!(f, "адрес Soulbeet: {m}"),
@@ -71,10 +79,17 @@ pub struct Track {
     pub artist: String,
 }
 
+struct TokenStore {
+    tokens: Arc<Mutex<Tokens>>,
+    path: PathBuf,
+}
+
 pub struct SoulbeetClient {
     urls: RwLock<(String, String)>,
     http: reqwest::Client,
     device_id: String,
+    /// Хранилище токенов для сохранения результата авто-релогина привязок.
+    store: RwLock<Option<TokenStore>>,
 }
 
 fn clean_url(raw: &str) -> String {
@@ -230,6 +245,13 @@ impl SoulbeetClient {
             urls: RwLock::new((clean_url(url_lan), clean_url(url_public))),
             http,
             device_id: default_device_id(),
+            store: RwLock::new(None),
+        }
+    }
+
+    pub fn set_token_store(&self, tokens: Arc<Mutex<Tokens>>, path: PathBuf) {
+        if let Ok(mut s) = self.store.write() {
+            *s = Some(TokenStore { tokens, path });
         }
     }
 
@@ -308,8 +330,68 @@ impl SoulbeetClient {
         if let Some(r) = &creds.renewal_secret {
             s.push(r.clone());
         }
+        if let Some(p) = &creds.password {
+            s.push(p.clone());
+        }
         s.retain(|x| !x.is_empty());
         s
+    }
+
+    fn authed_spec(creds: &Creds, method: Method, path: &str, body: Option<Value>) -> ReqSpec {
+        ReqSpec {
+            method,
+            path: path.to_string(),
+            body,
+            bearer: Some(creds.auth_token.clone()),
+            username: Some(creds.username.clone()),
+            headers: vec![],
+            secrets: Self::secrets_for(creds),
+        }
+    }
+
+    /// Вход по хранимому паролю привязки; ошибка входа → явное «привяжите заново».
+    pub async fn relogin(&self, creds: &Creds) -> Result<Creds, ApiError> {
+        let Some(password) = creds.password.clone().filter(|p| !p.is_empty()) else {
+            return Err(ApiError::Auth { username: creds.username.clone() });
+        };
+        match self.login(&creds.username, &password).await {
+            Ok(mut fresh) => {
+                fresh.password = Some(password);
+                Ok(fresh)
+            }
+            Err(e) => Err(ApiError::Relogin {
+                username: creds.username.clone(),
+                reason: e.to_string(),
+            }),
+        }
+    }
+
+    fn store_relogin(&self, old: &Creds, fresh: &Creds) {
+        let Some((tokens, path)) = self
+            .store
+            .read()
+            .ok()
+            .and_then(|s| s.as_ref().map(|s| (s.tokens.clone(), s.path.clone())))
+        else {
+            return;
+        };
+        let mut t = tokens.lock().unwrap();
+        let mut changed = false;
+        if let Some(d) = t.default.as_mut().filter(|d| d.auth_token == old.auth_token) {
+            *d = fresh.clone();
+            changed = true;
+        }
+        for bound in t.bound.values_mut() {
+            if bound.auth_token == old.auth_token {
+                *bound = fresh.clone();
+                changed = true;
+            }
+        }
+        if changed {
+            if let Err(e) = save_json_atomic(&path, &*t) {
+                eprintln!("soulbeet: токен привязки после релогина не сохранён: {e}");
+            }
+        }
     }
 
     pub async fn call(
@@ -319,16 +401,18 @@ impl SoulbeetClient {
         path: &str,
         body: Option<Value>,
     ) -> Result<Value, ApiError> {
-        let spec = ReqSpec {
-            method,
-            path: path.to_string(),
-            body,
-            bearer: Some(creds.auth_token.clone()),
-            username: Some(creds.username.clone()),
-            headers: vec![],
-            secrets: Self::secrets_for(creds),
+        let reply = match self
+            .send(Self::authed_spec(creds, method.clone(), path, body.clone()))
+            .await
+        {
+            Ok(r) => r,
+            Err(ApiError::Auth { .. }) if creds.password.as_deref().is_some_and(|p| !p.is_empty()) => {
+                let fresh = self.relogin(creds).await?;
+                self.store_relogin(creds, &fresh);
+                self.send(Self::authed_spec(&fresh, method, path, body)).await?
+            }
+            Err(e) => return Err(e),
         };
-        let reply = self.send(spec).await?;
         if reply.text.trim().is_empty() {
             return Ok(Value::Null);
         }
@@ -400,12 +484,19 @@ impl SoulbeetClient {
             renewal_secret: None,
             username: value_string(body.get("username")).unwrap_or_else(|| username.to_string()),
             user_id: value_string(body.get("user_id")).unwrap_or_default(),
+            password: None,
         };
         self.enroll(creds).await
     }
 
     pub async fn refresh(&self, creds: &Creds) -> Result<Creds, ApiError> {
-        let reply = self.refresh_with(creds, false).await?;
+        let reply = match self.refresh_with(creds, false).await {
+            Ok(r) => r,
+            Err(ApiError::Auth { .. }) if creds.password.as_deref().is_some_and(|p| !p.is_empty()) => {
+                return self.relogin(creds).await;
+            }
+            Err(e) => return Err(e),
+        };
         let mut out = creds.clone();
         Self::apply_refresh(&mut out, &reply);
         Ok(out)
@@ -689,6 +780,7 @@ mod tests {
             username: "alice".into(),
             user_id: "u-1".into(),
             exp_at: 0,
+            password: None,
         }
     }
 

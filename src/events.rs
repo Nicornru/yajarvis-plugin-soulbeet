@@ -185,6 +185,7 @@ mod tests {
     struct Recorded {
         path: String,
         headers: HashMap<String, String>,
+        body: String,
     }
 
     struct MockServer {
@@ -266,7 +267,8 @@ mod tests {
             }
             buf.extend_from_slice(&tmp[..n]);
         }
-        Some(Recorded { path, headers })
+        let body = String::from_utf8_lossy(&buf[header_end..buf.len().min(header_end + len)]).to_string();
+        Some(Recorded { path, headers, body })
     }
 
     fn temp_dir() -> std::path::PathBuf {
@@ -287,6 +289,7 @@ mod tests {
             username: username.into(),
             user_id: format!("u-{username}"),
             exp_at,
+            password: None,
         }
     }
 
@@ -406,6 +409,123 @@ mod tests {
             reqs[0].headers.get("authorization").map(String::as_str),
             Some("Bearer tok-alice")
         );
+    }
+
+    #[tokio::test]
+    async fn bound_401_relogins_silently() {
+        // Токен привязки протух: 401 → вход по хранимому паролю → повтор запроса новым токеном.
+        let alice_new = fake_jwt(9_999_999_999);
+        let server_jwt = fake_jwt(1_000);
+        let expected_auth = format!("Bearer {alice_new}");
+        let srv = MockServer::start({
+            let alice_new = alice_new.clone();
+            let server_jwt = server_jwt.clone();
+            let expected_auth = expected_auth.clone();
+            move |req| match req.path.as_str() {
+                "/api/vibe/preview" => {
+                    let auth = req.headers.get("authorization").map(String::as_str);
+                    if auth == Some(expected_auth.as_str()) {
+                        preview_ok()
+                    } else {
+                        (401, vec![], "Session ended: sign in again".into())
+                    }
+                }
+                "/api/auth/login" => (
+                    200,
+                    vec![set_cookie("auth_token", &server_jwt)],
+                    r#"{"username":"alice","user_id":"u-alice","role":"user"}"#.into(),
+                ),
+                "/api/auth/refresh" => (
+                    200,
+                    vec![
+                        set_cookie("auth_token", &alice_new),
+                        ("X-Soulbeet-Renewal".into(), "sec-alice-new".into()),
+                    ],
+                    "{}".into(),
+                ),
+                _ => (404, vec![], "not found".into()),
+            }
+        })
+        .await;
+        let rt = make_rt(&srv.url, json!({}));
+        {
+            let mut tokens = rt.tokens.lock().unwrap();
+            tokens.bound.get_mut("vp-alice").unwrap().auth_token = "tok-alice-old".into();
+            tokens.bound.get_mut("vp-alice").unwrap().password = Some("pw-alice".into());
+        }
+        handle(&rt, confident_speaker("vp-alice")).unwrap();
+
+        let reply = tools::handle(&rt, tool_call("mood_session", json!({}))).await.unwrap();
+        assert_eq!(reply["ok"], true);
+        assert_eq!(reply["count"], 1);
+
+        let reqs = srv.requests();
+        let paths: Vec<&str> = reqs.iter().map(|r| r.path.as_str()).collect();
+        assert_eq!(
+            paths,
+            vec!["/api/vibe/preview", "/api/auth/login", "/api/auth/refresh", "/api/vibe/preview"],
+            "должен быть вход и повтор запроса: {paths:?}"
+        );
+        assert_eq!(
+            reqs[0].headers.get("authorization").map(String::as_str),
+            Some("Bearer tok-alice-old")
+        );
+        let login_body: Value = serde_json::from_str(&reqs[1].body).unwrap();
+        assert_eq!(login_body["username"], "alice");
+        assert_eq!(login_body["password"], "pw-alice");
+        assert!(!reqs[1].headers.contains_key("authorization"), "login без Bearer");
+        assert_eq!(
+            reqs[3].headers.get("authorization").map(String::as_str),
+            Some(expected_auth.as_str()),
+            "повтор запроса с новым токеном"
+        );
+        assert!(
+            reqs.iter().all(|r| r.headers.get("authorization").map(String::as_str) != Some("Bearer tok-default")),
+            "никакого отката на токен владельца"
+        );
+
+        let stored = rt.tokens.lock().unwrap();
+        let alice = stored.bound.get("vp-alice").expect("привязка");
+        assert_eq!(alice.auth_token, alice_new);
+        assert_eq!(alice.renewal_secret.as_deref(), Some("sec-alice-new"));
+        assert_eq!(alice.password.as_deref(), Some("pw-alice"), "пароль сохраняется для следующих релогинов");
+        drop(stored);
+        let saved: Tokens = load_json(&rt.dir.join("tokens.json")).expect("tokens.json сохранён");
+        assert_eq!(saved.bound["vp-alice"].auth_token, alice_new);
+        assert_eq!(saved.bound["vp-alice"].password.as_deref(), Some("pw-alice"));
+    }
+
+    #[tokio::test]
+    async fn bound_password_changed_explicit_error() {
+        // Пароль на сервере сменили: login тоже 401 → явная ошибка «привяжите заново», без отката.
+        let srv = MockServer::start(|req| match req.path.as_str() {
+            "/api/auth/login" => (401, vec![], "Session ended: sign in again".into()),
+            _ => (401, vec![], "Session ended: sign in again".into()),
+        })
+        .await;
+        let rt = make_rt(&srv.url, json!({}));
+        {
+            let mut tokens = rt.tokens.lock().unwrap();
+            tokens.bound.get_mut("vp-alice").unwrap().auth_token = "tok-alice-old".into();
+            tokens.bound.get_mut("vp-alice").unwrap().password = Some("pw-old".into());
+        }
+        handle(&rt, confident_speaker("vp-alice")).unwrap();
+
+        let err = tools::handle(&rt, tool_call("mood_session", json!({}))).await.unwrap_err();
+        assert!(err.contains("привяжите заново"), "нет указания привязать заново: {err}");
+        assert!(err.contains("alice"), "нет username: {err}");
+        assert!(!err.contains("pw-old"), "пароль утёк: {err}");
+        assert!(!err.contains("tok-alice-old"), "токен утёк: {err}");
+
+        let reqs = srv.requests();
+        let paths: Vec<&str> = reqs.iter().map(|r| r.path.as_str()).collect();
+        assert_eq!(paths, vec!["/api/vibe/preview", "/api/auth/login"], "без повтора и отката: {paths:?}");
+        assert!(
+            reqs.iter().all(|r| r.headers.get("authorization").map(String::as_str) != Some("Bearer tok-default")),
+            "отката на токен владельца быть не должно"
+        );
+        assert_eq!(rt.tokens.lock().unwrap().bound["vp-alice"].auth_token, "tok-alice-old");
+        assert!(load_json::<Tokens>(&rt.dir.join("tokens.json")).is_none());
     }
 
     #[tokio::test]
