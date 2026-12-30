@@ -113,13 +113,10 @@ fn scrub(text: &str, secrets: &[String]) -> String {
 }
 
 fn enc(s: &str) -> String {
-    s.chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
-                c.to_string()
-            } else {
-                format!("%{:02X}", c as u32)
-            }
+    s.bytes()
+        .map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => (b as char).to_string(),
+            _ => format!("%{b:02X}"),
         })
         .collect()
 }
@@ -277,6 +274,7 @@ impl SoulbeetClient {
             let text = match resp.text().await {
                 Ok(t) => t,
                 Err(e) => {
+                    // Повтор POST на запасном адресе не идемпотентен: обрыв чтения тела тоже уводит на другой URL.
                     last_net = Some(ApiError::Net(scrub(&err_chain(&e), &spec.secrets)));
                     continue;
                 }
@@ -370,7 +368,14 @@ impl SoulbeetClient {
             headers: vec![],
             secrets: vec![password.to_string()],
         };
-        let reply = self.send(spec).await?;
+        let reply = match self.send(spec).await {
+            Ok(r) => r,
+            Err(ApiError::Auth) => {
+                // Вход без Bearer: 401 — неверный пароль, а не протухшая привязка.
+                return Err(ApiError::Server { code: 401, message: "неверный логин или пароль".into() });
+            }
+            Err(e) => return Err(e),
+        };
         let token = cookie_value(&reply.headers, "auth_token").ok_or_else(|| ApiError::Server {
             code: reply.status,
             message: "ответ входа без Set-Cookie auth_token".into(),
@@ -429,9 +434,10 @@ impl SoulbeetClient {
         let v = self.call(creds, Method::POST, "/api/acquire-and-play", Some(body)).await?;
         let status = v.get("status").cloned().unwrap_or(Value::Null);
         match status.get("kind").and_then(Value::as_str).unwrap_or("") {
-            "already_owned" => Ok(AcquireStatus::AlreadyOwned {
-                navidrome_song_id: value_string(status.get("navidrome_song_id")).unwrap_or_default(),
-            }),
+            "already_owned" => match value_string(status.get("navidrome_song_id")) {
+                Some(navidrome_song_id) => Ok(AcquireStatus::AlreadyOwned { navidrome_song_id }),
+                None => Err(ApiError::Server { code: 502, message: "already_owned без navidrome_song_id".into() }),
+            },
             "started" => Ok(AcquireStatus::Started {
                 request_id: value_string(v.get("request_id"))
                     .or_else(|| value_string(status.get("request_id")))
@@ -1040,5 +1046,53 @@ mod tests {
         let text = err.to_string();
         assert!(text.contains("[redacted]"), "сообщение без метки: {text}");
         assert!(!text.contains(&token), "токен утёк: {text}");
+    }
+
+    #[tokio::test]
+    async fn search3_percent_encodes_utf8_query_bytes() {
+        let srv = MockServer::start(|_| {
+            (
+                200,
+                vec![],
+                r#"{"subsonic-response":{"status":"ok","search3Result":{"song":[]}}}"#.into(),
+            )
+        })
+        .await;
+        let client = SoulbeetClient::new(&srv.url, "");
+        let sub = SubsonicCreds {
+            base_url: srv.url.clone(),
+            username: "nd".into(),
+            subsonic_salt: "s4lt".into(),
+            subsonic_token: "tok".into(),
+            api_version: "1.16.1".into(),
+            client_name: "Soulbeet".into(),
+        };
+        let tracks = client.search3(&sub, "Кино").await.unwrap();
+        assert!(tracks.is_empty());
+        let path = &srv.requests()[0].path;
+        assert!(path.contains("query=%D0%9A%D0%B8%D0%BD%D0%BE"), "path: {path}");
+        assert!(!path.contains("%41F") && !path.contains("%42F"), "битый percent-encoding: {path}");
+    }
+
+    #[tokio::test]
+    async fn already_owned_without_song_id_is_server_error() {
+        let srv = MockServer::start(|_| {
+            (200, vec![], r#"{"request_id":"r0","status":{"kind":"already_owned"}}"#.into())
+        })
+        .await;
+        let client = SoulbeetClient::new(&srv.url, "");
+        let err = client.acquire_and_play(&creds(&fake_jwt(EXP)), "A", "B").await.unwrap_err();
+        assert_eq!(err, ApiError::Server { code: 502, message: "already_owned без navidrome_song_id".into() });
+    }
+
+    #[tokio::test]
+    async fn login_401_is_server_error_not_auth() {
+        let srv = MockServer::start(|_| (401, vec![], "Session ended: sign in again".into())).await;
+        let client = SoulbeetClient::new(&srv.url, "");
+        let err = match client.login("alice", "wrong").await {
+            Ok(_) => panic!("401 при входе не должен вернуть Creds"),
+            Err(e) => e,
+        };
+        assert_eq!(err, ApiError::Server { code: 401, message: "неверный логин или пароль".into() });
     }
 }
