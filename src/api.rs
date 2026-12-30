@@ -406,7 +406,14 @@ impl SoulbeetClient {
             headers: vec![],
             secrets: vec![code.to_string()],
         };
-        let reply = self.send(spec).await?;
+        let reply = match self.send(spec).await {
+            Ok(r) => r,
+            Err(ApiError::Auth) => {
+                // Привязка без Bearer: 401 — неверный или просроченный код, а не протухшая привязка.
+                return Err(ApiError::Server { code: 401, message: "неверный или просроченный код привязки".into() });
+            }
+            Err(e) => return Err(e),
+        };
         let body: Value = serde_json::from_str(&reply.text).unwrap_or(Value::Null);
         let token = value_string(body.get("auth_token")).ok_or_else(|| ApiError::Server {
             code: reply.status,
@@ -546,7 +553,8 @@ impl SoulbeetClient {
         let status = resp.status().as_u16();
         let text = resp.text().await.map_err(|e| ApiError::Net(scrub(&err_chain(&e), &secrets)))?;
         if status == 401 {
-            return Err(ApiError::Auth);
+            // Subsonic-авторизация Navidrome, а не привязка Soulbeet.
+            return Err(ApiError::Server { code: 401, message: "Navidrome отклонил доступ (401)".into() });
         }
         if !(200..300).contains(&status) {
             return Err(match server_error(status, &text) {
@@ -1100,5 +1108,32 @@ mod tests {
             Err(e) => e,
         };
         assert_eq!(err, ApiError::Server { code: 401, message: "неверный логин или пароль".into() });
+    }
+
+    #[tokio::test]
+    async fn search3_401_is_server_error_not_auth() {
+        let srv = MockServer::start(|_| (401, vec![], "unauthorized".into())).await;
+        let client = SoulbeetClient::new(&srv.url, "");
+        let sub = SubsonicCreds {
+            base_url: srv.url.clone(),
+            username: "nd".into(),
+            subsonic_salt: "s4lt".into(),
+            subsonic_token: "tok".into(),
+            api_version: "1.16.1".into(),
+            client_name: "Soulbeet".into(),
+        };
+        let err = client.search3(&sub, "Кино").await.unwrap_err();
+        assert!(matches!(err, ApiError::Server { code: 401, .. }), "err: {err:?}");
+    }
+
+    #[tokio::test]
+    async fn redeem_pairing_401_is_server_error_not_auth() {
+        let srv = MockServer::start(|_| (401, vec![], "Session ended: sign in again".into())).await;
+        let client = SoulbeetClient::new(&srv.url, "");
+        let err = client.redeem_pairing("BAD-CODE", "YaJarvis").await.err().expect("401 при привязке");
+        assert_eq!(
+            err,
+            ApiError::Server { code: 401, message: "неверный или просроченный код привязки".into() }
+        );
     }
 }

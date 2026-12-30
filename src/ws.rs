@@ -55,6 +55,18 @@ impl OrderRegistry {
         self.orders.lock().unwrap().get(request_id).cloned()
     }
 
+    pub fn snapshot(&self) -> Vec<(String, Order)> {
+        let mut items: Vec<(String, Order)> = self
+            .orders
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(id, order)| (id.clone(), order.clone()))
+            .collect();
+        items.sort_by(|a, b| a.0.cmp(&b.0));
+        items
+    }
+
     pub fn len(&self) -> usize {
         self.orders.lock().unwrap().len()
     }
@@ -159,7 +171,7 @@ impl WsWorker {
                     Ok(ws) => {
                         backoff = INITIAL_BACKOFF;
                         log!("WS: подключён к {}", base);
-                        self.session(ws, &mut handled_ready).await;
+                        self.session(ws, &mut handled_ready, &token).await;
                         log!("WS: соединение закрыто");
                         break;
                     }
@@ -213,7 +225,7 @@ impl WsWorker {
         }
     }
 
-    async fn session(&self, mut ws: WsStream, handled_ready: &mut HashSet<String>) {
+    async fn session(&self, mut ws: WsStream, handled_ready: &mut HashSet<String>, token: &str) {
         while let Some(msg) = ws.next().await {
             match msg {
                 Ok(Message::Text(text)) => self.handle_text(text.as_str(), handled_ready).await,
@@ -223,7 +235,7 @@ impl WsWorker {
                 Ok(Message::Close(_)) => break,
                 Ok(_) => {}
                 Err(e) => {
-                    log!("WS: ошибка чтения: {e}");
+                    log!("WS: ошибка чтения: {}", scrub(&e.to_string(), token));
                     break;
                 }
             }
@@ -250,6 +262,7 @@ impl WsWorker {
         } else if let Some(arr) = payload.get("jobs").and_then(Value::as_array) {
             arr
         } else {
+            log!("WS: Snapshot неожиданной формы: {}", shape_name(payload));
             return;
         };
         let mut live = HashSet::new();
@@ -301,6 +314,7 @@ impl WsWorker {
                     self.play_song(&song_id).await;
                     self.say("Скачалось, включаю").await;
                 } else {
+                    // Решение: navidrome_song_id не кэшируем — say называет трек, пользователь спросит его в Navidrome.
                     let label = match (artist.is_empty(), title.is_empty()) {
                         (false, false) => format!("{artist} — {title}"),
                         (false, true) => artist,
@@ -343,12 +357,12 @@ impl WsWorker {
     }
 }
 
-async fn plugin_call(host: &dyn Host, tool: &str, args: Value, timeout_ms: u64) -> Result<Value, String> {
+pub(crate) async fn plugin_call(host: &dyn Host, tool: &str, args: Value, timeout_ms: u64) -> Result<Value, String> {
     let reply = host.call_plugin("navidrome", tool, args, timeout_ms).await?;
     unwrap_plugin(reply)
 }
 
-fn unwrap_plugin(v: Value) -> Result<Value, String> {
+pub(crate) fn unwrap_plugin(v: Value) -> Result<Value, String> {
     match v.get("ok").and_then(Value::as_bool) {
         Some(false) => Err(v
             .get("error")
@@ -478,6 +492,17 @@ fn scrub(text: &str, token: &str) -> String {
 
 fn clip(s: &str, n: usize) -> String {
     s.chars().take(n).collect()
+}
+
+fn shape_name(v: &Value) -> String {
+    match v {
+        Value::Null => "null".into(),
+        Value::Bool(_) => "bool".into(),
+        Value::Number(_) => "number".into(),
+        Value::String(s) => format!("string({})", s.chars().count()),
+        Value::Array(a) => format!("array({})", a.len()),
+        Value::Object(m) => format!("object({})", m.len()),
+    }
 }
 
 async fn sleep_backoff(backoff: &mut Duration) {

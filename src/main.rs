@@ -13,6 +13,7 @@ macro_rules! log {
 }
 
 mod ws;
+mod tools;
 
 #[derive(Clone, serde::Deserialize)]
 #[serde(default)]
@@ -66,10 +67,11 @@ struct Runtime {
     tokens: Arc<Mutex<state::Tokens>>,
     api: Arc<api::SoulbeetClient>,
     orders: Arc<ws::OrderRegistry>,
+    host: Arc<dyn ws::Host>,
 }
 
 impl Runtime {
-    fn new(dir: PathBuf, settings: &Map<String, Value>) -> Self {
+    fn new(dir: PathBuf, settings: &Map<String, Value>, host: Arc<dyn ws::Host>) -> Self {
         let tokens = state::load_json(&dir.join("tokens.json")).unwrap_or_default();
         let cfg = Settings::from_map(settings);
         let api = api::SoulbeetClient::new(&cfg.url_lan, &cfg.url_public);
@@ -79,6 +81,7 @@ impl Runtime {
             tokens: Arc::new(Mutex::new(tokens)),
             api: Arc::new(api),
             orders: Arc::new(ws::OrderRegistry::new()),
+            host,
         }
     }
 }
@@ -88,6 +91,10 @@ struct SoulbeetPlugin {
 }
 
 impl Plugin for SoulbeetPlugin {
+    fn tools(&self) -> Vec<Value> {
+        tools::schemas()
+    }
+
     fn configure(&self, settings: Map<String, Value>) {
         let cfg = Settings::from_map(&settings);
         self.rt.api.set_urls(&cfg.url_lan, &cfg.url_public);
@@ -100,8 +107,15 @@ impl Plugin for SoulbeetPlugin {
         *self.rt.cfg.write().unwrap() = cfg;
     }
 
-    fn request(&self, _method: &str, _params: Value) -> Response<'_> {
-        Box::pin(async { Ok(Value::Null) })
+    fn request(&self, method: &str, params: Value) -> Response<'_> {
+        let rt = self.rt.clone();
+        let method = method.to_string();
+        Box::pin(async move {
+            match method.as_str() {
+                "tool" => tools::handle(&rt, params).await,
+                _ => Err("неизвестный метод".into()),
+            }
+        })
     }
 
     fn stop(&self) {}
@@ -122,7 +136,7 @@ fn spawn_workers(rt: Arc<Runtime>, host: HostLink) {
 async fn main() -> std::io::Result<()> {
     process::serve_rpc(|init, host| {
         let dir = std::env::current_dir().map_err(|e| format!("нет доступа к каталогу данных: {e}"))?;
-        let rt = Arc::new(Runtime::new(dir, &init.settings));
+        let rt = Arc::new(Runtime::new(dir, &init.settings, Arc::new(host.clone())));
         let cfg = rt.cfg.read().unwrap();
         let tokens = rt.tokens.lock().unwrap();
         log!(
@@ -143,4 +157,28 @@ async fn main() -> std::io::Result<()> {
         Ok(Box::new(SoulbeetPlugin { rt }))
     })
     .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    struct NoopHost;
+
+    impl ws::Host for NoopHost {
+        fn call<'a>(&'a self, _method: &'a str, _params: Value, _timeout: Duration) -> ws::HostFut<'a> {
+            Box::pin(async { Ok(Value::Null) })
+        }
+    }
+
+    #[tokio::test]
+    async fn unknown_request_method_is_error() {
+        let dir = std::env::temp_dir().join(format!("soulbeet-main-test-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let rt = Arc::new(Runtime::new(dir, &Map::new(), Arc::new(NoopHost)));
+        let plugin = SoulbeetPlugin { rt };
+        let err = plugin.request("bogus", Value::Null).await.err().expect("неизвестный метод должен быть ошибкой");
+        assert_eq!(err, "неизвестный метод");
+    }
 }
