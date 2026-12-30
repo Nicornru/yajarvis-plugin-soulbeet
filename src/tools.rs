@@ -7,7 +7,7 @@ use serde_json::json;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-const PLUGIN_CALL_TIMEOUT_MS: u64 = 15_000;
+const PLUGIN_CALL_TIMEOUT_MS: u64 = 8_000;
 const SEARCH_TIMEOUT: Duration = Duration::from_secs(4);
 
 pub fn schemas() -> Vec<Value> {
@@ -152,19 +152,20 @@ async fn order(rt: &Runtime, args: &Value) -> Result<Value, String> {
             Ok(json!({"ok": true, "status": "already_owned", "played": true}))
         }
         AcquireStatus::Started { request_id } => {
-            let mut similar_started = false;
-            if while_downloading == "similar" {
-                similar_started = start_similar(rt, &creds, &artist).await;
-            }
             rt.orders.insert(
                 request_id.clone(),
                 Order {
-                    artist,
+                    artist: artist.clone(),
                     title,
                     speaker_user_id: None,
-                    similar_started,
+                    similar_started: false,
                 },
             );
+            let mut similar_started = false;
+            if while_downloading == "similar" && start_similar(rt, &creds, &artist).await {
+                rt.orders.mark_similar_started(&request_id);
+                similar_started = true;
+            }
             let instruction = match while_downloading.as_str() {
                 "similar" => "скажи, что скачиваешь и уже включил похожее",
                 "ask" => "спроси, включить ли похожее",
@@ -301,6 +302,14 @@ async fn import_playlist(rt: &Runtime, args: &Value) -> Result<Value, String> {
         .unwrap_or_else(|| "Импорт плейлиста".into());
     let tracks = preview.get("tracks").cloned().unwrap_or_else(|| json!([]));
     let commit = rt.api.playlist_import_commit(&creds, &name, tracks).await.map_err(|e| e.to_string())?;
+    let raw_outcomes = commit
+        .get("outcomes")
+        .map(Value::to_string)
+        .unwrap_or_else(|| "null".into());
+    log!(
+        "tools: import commit outcomes: {}",
+        crate::ws::scrub(&raw_outcomes, &creds.auth_token)
+    );
     let (in_library, queued, refused) = import_counts(&commit);
     Ok(json!({
         "ok": true,
@@ -360,9 +369,22 @@ async fn smart_playlist(rt: &Runtime, args: &Value) -> Result<Value, String> {
         .and_then(Value::as_array)
         .cloned()
         .unwrap_or_default();
-    tracks.truncate(max_len);
+    let ignored: Vec<Value> = if tracks.len() > max_len {
+        tracks
+            .split_off(max_len)
+            .iter()
+            .map(|t| {
+                json!({
+                    "artist": t.get("artist").and_then(Value::as_str).unwrap_or("").trim(),
+                    "title": t.get("title").and_then(Value::as_str).unwrap_or("").trim()
+                })
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
     if tracks.is_empty() {
-        return Ok(json!({"ok": false, "missing": []}));
+        return Ok(json!({"ok": false, "missing": [], "ignored": ignored}));
     }
     let creds = require_bearer(rt)?;
     let sub: SubsonicCreds = rt.api.bootstrap(&creds).await.map_err(|e| e.to_string())?;
@@ -372,6 +394,10 @@ async fn smart_playlist(rt: &Runtime, args: &Value) -> Result<Value, String> {
     for track in &tracks {
         let artist = track.get("artist").and_then(Value::as_str).unwrap_or("").trim().to_string();
         let title = track.get("title").and_then(Value::as_str).unwrap_or("").trim().to_string();
+        if artist.is_empty() && title.is_empty() {
+            missing.push(json!({"artist": artist, "title": title}));
+            continue;
+        }
         let query = format!("{artist} {title}").trim().to_string();
         let found = match tokio::time::timeout(SEARCH_TIMEOUT, rt.api.search3(&sub, &query)).await {
             Ok(Ok(results)) => results.into_iter().find(|t| !t.id.is_empty()).map(|t| t.id),
@@ -391,10 +417,10 @@ async fn smart_playlist(rt: &Runtime, args: &Value) -> Result<Value, String> {
         }
     }
     if confirmed.is_empty() {
-        return Ok(json!({"ok": false, "missing": missing}));
+        return Ok(json!({"ok": false, "missing": missing, "ignored": ignored}));
     }
     play_ids(rt, &confirmed, Some(shuffle)).await?;
-    Ok(json!({"ok": true, "played": confirmed.len(), "missing": missing}))
+    Ok(json!({"ok": true, "played": confirmed.len(), "missing": missing, "ignored": ignored}))
 }
 
 #[cfg(test)]
@@ -645,6 +671,42 @@ mod tests {
         assert_eq!(ids.len(), 15);
         assert_eq!(ids[0], "sim-1");
         assert_eq!(ids[14], "sim-15");
+
+        let reqs = srv.requests();
+        let acquire = reqs
+            .iter()
+            .find(|r| r.path == "/api/acquire-and-play")
+            .expect("запрос acquire_and_play");
+        assert_eq!(acquire.headers.get("authorization").map(String::as_str), Some("Bearer tok-1"));
+        assert!(!acquire.headers.contains_key("cookie"), "cookie не должен отправляться");
+    }
+
+    #[tokio::test]
+    async fn order_similar_failure_still_registers_without_similar_started() {
+        let srv = MockServer::start(|req| match req.path.as_str() {
+            "/api/acquire-and-play" => (
+                200,
+                vec![],
+                r#"{"request_id":"req-f","status":{"kind":"started","batch_id":"b","job_id":"j","backend_ids":[]}}"#.into(),
+            ),
+            "/api/client/bootstrap" => (500, vec![], "bootstrap failed".into()),
+            _ => (404, vec![], "not found".into()),
+        })
+        .await;
+        let (host, mut rx) = FakeHost::new();
+        let rt = make_rt(&srv.url, json!({"on_missing": "ask", "while_downloading": "similar"}), host);
+        let reply = handle(
+            &rt,
+            tool_call("soulbeet_order", json!({"artist": "Кино", "title": "Группа крови", "user_confirmed": true})),
+        )
+        .await
+        .unwrap();
+        assert_eq!(reply["ok"], true);
+        assert_eq!(reply["request_id"], "req-f");
+        assert_eq!(reply["similar_started"], false);
+        let order = rt.orders.get("req-f").expect("заказ зарегистрирован несмотря на сбой похожего");
+        assert!(!order.similar_started);
+        assert!(plugin_calls(&mut rx).is_empty(), "похожее не включено");
     }
 
     #[tokio::test]
@@ -840,6 +902,64 @@ mod tests {
         let calls = plugin_calls(&mut rx);
         assert!(!calls.iter().any(|c| c.params["tool"] == "navidrome_play_ids"));
         assert!(!calls.iter().any(|c| c.params["tool"] == "navidrome_enqueue_ids"));
+    }
+
+    #[tokio::test]
+    async fn smart_playlist_truncation_ignored_and_empty_track_is_miss_without_search() {
+        let srv = MockServer::start(|req| match req.path.as_str() {
+            "/api/client/bootstrap" => {
+                let host = req.headers.get("host").cloned().unwrap_or_default();
+                (
+                    200,
+                    vec![],
+                    format!(
+                        r#"{{"navidrome":{{"base_url":"http://{host}","username":"nd","subsonic_salt":"s4lt","subsonic_token":"tok","api_version":"1.16.1","client_name":"Soulbeet"}}}}"#
+                    ),
+                )
+            }
+            p if p.starts_with("/rest/search3?") => (
+                200,
+                vec![],
+                r#"{"subsonic-response":{"status":"ok","search3Result":{"song":[{"id":"t1","title":"One","artist":"Artist A"}]}}}"#.into(),
+            ),
+            _ => (500, vec![], "unexpected".into()),
+        })
+        .await;
+        let (host, mut rx) = FakeHost::new();
+        let rt = make_rt(
+            &srv.url,
+            json!({"smart_playlist_enabled": true, "smart_playlist_length": 2}),
+            host,
+        );
+        let reply = handle(
+            &rt,
+            tool_call(
+                "soulbeet_smart_playlist",
+                json!({"tracks": [
+                    {"artist": "Artist A", "title": "One"},
+                    {"artist": "", "title": ""},
+                    {"artist": "Artist B", "title": "Two"}
+                ]}),
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(reply["ok"], true);
+        assert_eq!(reply["played"], 1);
+        assert_eq!(reply["missing"], json!([{"artist": "", "title": ""}]));
+        assert_eq!(reply["ignored"], json!([{"artist": "Artist B", "title": "Two"}]));
+        let search_requests = srv
+            .requests()
+            .iter()
+            .filter(|r| r.path.starts_with("/rest/search3?"))
+            .count();
+        assert_eq!(search_requests, 1, "пустой трек не должен искать в Navidrome");
+        let calls = plugin_calls(&mut rx);
+        let play = calls
+            .iter()
+            .find(|c| c.params["tool"] == "navidrome_play_ids")
+            .expect("navidrome_play_ids");
+        assert_eq!(play.params["arguments"]["ids"], json!(["t1"]));
     }
 
     #[tokio::test]

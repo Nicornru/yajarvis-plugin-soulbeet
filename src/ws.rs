@@ -55,6 +55,12 @@ impl OrderRegistry {
         self.orders.lock().unwrap().get(request_id).cloned()
     }
 
+    pub fn mark_similar_started(&self, request_id: &str) {
+        if let Some(order) = self.orders.lock().unwrap().get_mut(request_id) {
+            order.similar_started = true;
+        }
+    }
+
     pub fn snapshot(&self) -> Vec<(String, Order)> {
         let mut items: Vec<(String, Order)> = self
             .orders
@@ -482,7 +488,7 @@ async fn connect_ws(url: &str, token: &str) -> Result<WsStream, ConnectError> {
     }
 }
 
-fn scrub(text: &str, token: &str) -> String {
+pub(crate) fn scrub(text: &str, token: &str) -> String {
     let mut out = text.to_string();
     if !token.is_empty() {
         out = out.replace(token, "[redacted]");
