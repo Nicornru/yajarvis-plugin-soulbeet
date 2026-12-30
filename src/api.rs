@@ -522,10 +522,29 @@ impl SoulbeetClient {
     pub async fn bootstrap(&self, creds: &Creds) -> Result<SubsonicCreds, ApiError> {
         let v = self.call(creds, Method::GET, "/api/client/bootstrap", None).await?;
         let nd = v.get("navidrome").cloned().unwrap_or(Value::Null);
-        serde_json::from_value(nd).map_err(|e| ApiError::Server {
+        let mut sub: SubsonicCreds = serde_json::from_value(nd).map_err(|e| ApiError::Server {
             code: 200,
             message: format!("bootstrap без navidrome: {e}"),
-        })
+        })?;
+        sub.base_url = self.resolve_subsonic_base(&sub.base_url);
+        Ok(sub)
+    }
+
+    /// bootstrap может отдать относительный base_url вроде `/api/navidrome-proxy`.
+    fn resolve_subsonic_base(&self, base: &str) -> String {
+        let b = base.trim().trim_end_matches('/');
+        if b.is_empty() || b.contains("://") {
+            return b.to_string();
+        }
+        let Some(root) = self.base_urls().into_iter().next() else {
+            return b.to_string();
+        };
+        let root = root.trim_end_matches('/');
+        if b.starts_with('/') {
+            format!("{root}{b}")
+        } else {
+            format!("{root}/{b}")
+        }
     }
 
     /// Subsonic search3 через base_url из bootstrap: Soulbeet уже отдаёт готовый t и salt.
@@ -583,7 +602,12 @@ impl SoulbeetClient {
             let code = root.pointer("/error/code").and_then(Value::as_u64).and_then(|c| u16::try_from(c).ok()).unwrap_or(0);
             return Err(ApiError::Server { code, message: scrub(&msg, &secrets) });
         }
-        let songs = root.pointer("/search3Result/song").and_then(Value::as_array).cloned().unwrap_or_default();
+        let songs = root
+            .pointer("/searchResult3/song")
+            .or_else(|| root.pointer("/search3Result/song"))
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
         Ok(songs
             .iter()
             .map(|s| Track {
@@ -997,27 +1021,22 @@ mod tests {
     #[tokio::test]
     async fn bootstrap_and_search3_use_subsonic_token_auth() {
         let srv = MockServer::start(|req| match req.path.as_str() {
-            "/api/client/bootstrap" => {
-                let host = req.headers.get("host").cloned().unwrap_or_default();
-                (
-                    200,
-                    vec![],
-                    format!(
-                        r#"{{"navidrome":{{"base_url":"http://{host}","username":"nd","subsonic_salt":"s4lt","subsonic_token":"tok","api_version":"1.16.1","client_name":"Soulbeet"}}}}"#
-                    ),
-                )
-            }
-            p if p.starts_with("/rest/search3?") => (
+            "/api/client/bootstrap" => (
                 200,
                 vec![],
-                r#"{"subsonic-response":{"status":"ok","search3Result":{"song":[{"id":"t1","title":"One","artist":"Artist A"}]}}}"#.into(),
+                r#"{"navidrome":{"base_url":"/api/navidrome-proxy","username":"nd","subsonic_salt":"s4lt","subsonic_token":"tok","api_version":"1.16.1","client_name":"Soulbeet"}}"#.into(),
+            ),
+            p if p.starts_with("/api/navidrome-proxy/rest/search3?") => (
+                200,
+                vec![],
+                r#"{"subsonic-response":{"status":"ok","searchResult3":{"song":[{"id":"t1","title":"One","artist":"Artist A"}]}}}"#.into(),
             ),
             _ => (404, vec![], "not found".into()),
         })
         .await;
         let client = SoulbeetClient::new(&srv.url, "");
         let sub = client.bootstrap(&creds(&fake_jwt(EXP))).await.unwrap();
-        assert_eq!(sub.base_url, srv.url);
+        assert_eq!(sub.base_url, format!("{}/api/navidrome-proxy", srv.url));
         assert_eq!(sub.username, "nd");
         assert_eq!(sub.subsonic_token, "tok");
 
