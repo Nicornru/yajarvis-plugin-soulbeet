@@ -1,5 +1,6 @@
 //! soulbeet — Rust-плагин YaJarvis: заказ музыки через Soulbeet, фоновые загрузки,
 //! токены по аккаунтам и привязка голосов. Данные — в cwd, секреты не логируются.
+mod api;
 mod state;
 
 use jarvis_plugin_sdk::{process, Map, Plugin, Response, Value};
@@ -60,13 +61,15 @@ struct Runtime {
     dir: PathBuf,
     cfg: RwLock<Settings>,
     tokens: Mutex<state::Tokens>,
+    api: api::SoulbeetClient,
 }
 
 impl Runtime {
     fn new(dir: PathBuf, settings: &Map<String, Value>) -> Self {
         let tokens = state::load_json(&dir.join("tokens.json")).unwrap_or_default();
         let cfg = Settings::from_map(settings);
-        Self { dir, cfg: RwLock::new(cfg), tokens: Mutex::new(tokens) }
+        let api = api::SoulbeetClient::new(&cfg.url_lan, &cfg.url_public);
+        Self { dir, cfg: RwLock::new(cfg), tokens: Mutex::new(tokens), api }
     }
 }
 
@@ -77,6 +80,7 @@ struct SoulbeetPlugin {
 impl Plugin for SoulbeetPlugin {
     fn configure(&self, settings: Map<String, Value>) {
         let cfg = Settings::from_map(&settings);
+        self.rt.api.set_urls(&cfg.url_lan, &cfg.url_public);
         log!(
             "настройки обновлены: on_missing={}, while_downloading={}, smart_playlist={}",
             cfg.on_missing,
