@@ -996,4 +996,16 @@ mod tests {
         let saved: Tokens = crate::state::load_json(&tokens_path).expect("tokens.json сохранён");
         assert_eq!(saved.default.unwrap().auth_token, "tok-new");
     }
+
+    #[test]
+    fn ws_url_maps_https_to_wss_and_http_to_ws() {
+        assert_eq!(
+            ws_url("https://music.example.com/"),
+            "wss://music.example.com/api/downloads/updates?snapshot=true"
+        );
+        assert_eq!(
+            ws_url("http://192.168.1.10:3000"),
+            "ws://192.168.1.10:3000/api/downloads/updates?snapshot=true"
+        );
+    }
 }
