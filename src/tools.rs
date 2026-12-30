@@ -125,9 +125,23 @@ pub async fn handle(rt: &Runtime, params: Value) -> Result<Value, String> {
         "downloads_status" => status(rt).await,
         "import_playlist" => import_playlist(rt, &args).await,
         "soulbeet_smart_playlist" => smart_playlist(rt, &args).await,
-        "soulbeet_creds" => events::creds_payload(rt).await,
-        "soulbeet_wave" => wave(rt).await,
+        "soulbeet_creds" => {
+            require_player_caller(&params)?;
+            events::creds_payload(rt).await
+        }
+        "soulbeet_wave" => {
+            require_player_caller(&params)?;
+            wave(rt).await
+        }
         _ => Err("неизвестный инструмент".into()),
+    }
+}
+
+/// Внутренние инструменты пары доступны только плееру soulbeet-navidrome (не LLM/другим плагинам).
+fn require_player_caller(params: &Value) -> Result<(), String> {
+    match params.get("caller").and_then(Value::as_str) {
+        Some(crate::ws::PLAYER_ID) => Ok(()),
+        _ => Err(format!("инструмент доступен только плагину {}", crate::ws::PLAYER_ID)),
     }
 }
 
@@ -689,7 +703,12 @@ mod tests {
             tokens.bound.insert("vp-alice".into(), creds_for("tok-alice", "alice"));
             *rt.speaker.lock().unwrap() = Some("vp-alice".into());
         }
-        let payload = handle(&rt, tool_call("soulbeet_creds", json!({}))).await.unwrap();
+        let payload = handle(
+            &rt,
+            json!({"name": "soulbeet_creds", "arguments": {}, "caller": "soulbeet-navidrome"}),
+        )
+        .await
+        .unwrap();
         assert_eq!(payload["proto"], 1);
         assert_eq!(payload["default"]["username"], "nd-owner");
         assert_eq!(payload["default"]["base_url"], format!("{}/nd-owner", srv.url));
@@ -728,7 +747,12 @@ mod tests {
             tokens.default = Some(creds_for("tok-owner", "owner"));
             tokens.bound.insert("vp-alice".into(), creds_for("tok-alice", "alice"));
         }
-        let payload = handle(&rt, tool_call("soulbeet_creds", json!({}))).await.unwrap();
+        let payload = handle(
+            &rt,
+            json!({"name": "soulbeet_creds", "arguments": {}, "caller": "soulbeet-navidrome"}),
+        )
+        .await
+        .unwrap();
         assert_eq!(payload["default"]["username"], "nd-owner", "без настройки дефолт — владелец");
         let reqs = srv.requests();
         let first = reqs
@@ -766,7 +790,12 @@ mod tests {
             tokens.bound.insert("vp-alice".into(), creds_for("tok-alice", "alice"));
             *rt.speaker.lock().unwrap() = Some("vp-alice".into());
         }
-        let reply = handle(&rt, tool_call("soulbeet_wave", json!({}))).await.unwrap();
+        let reply = handle(
+            &rt,
+            json!({"name": "soulbeet_wave", "arguments": {}, "caller": "soulbeet-navidrome"}),
+        )
+        .await
+        .unwrap();
         assert_eq!(reply["ids"], json!(["s1", "s2"]), "все треки уже в библиотеке");
 
         let reqs = srv.requests();
@@ -776,6 +805,44 @@ mod tests {
         let body: Value = serde_json::from_str(&reqs[0].body).unwrap();
         assert_eq!(body["req"]["limit"], 50);
         assert!(plugin_calls(&mut rx).is_empty(), "волна только возвращает ids");
+    }
+
+    #[tokio::test]
+    async fn internal_tools_require_player_caller() {
+        let srv = MockServer::start(|_| {
+            (
+                200,
+                vec![],
+                r#"{"navidrome":{"base_url":"http://nd","username":"nd","subsonic_salt":"s","subsonic_token":"tok-secret","api_version":"1.16.1","client_name":"Soulbeet"},"matching_count":1,"tracks":[{"song_id":"s1","owned":true}]}"#.into(),
+            )
+        })
+        .await;
+        let (host, mut rx) = FakeHost::new();
+        let rt = make_rt(&srv.url, json!({}), host);
+        {
+            let mut tokens = rt.tokens.lock().unwrap();
+            tokens.default = Some(creds_for("tok-owner", "owner"));
+            tokens.bound.insert("vp-alice".into(), creds_for("tok-alice", "alice"));
+            *rt.speaker.lock().unwrap() = Some("vp-alice".into());
+        }
+        let callers = [
+            json!({"name": "soulbeet_creds", "arguments": {}}),
+            json!({"name": "soulbeet_creds", "arguments": {}, "caller": "other-plugin"}),
+            json!({"name": "soulbeet_wave", "arguments": {}}),
+            json!({"name": "soulbeet_wave", "arguments": {}, "caller": "other-plugin"}),
+            json!({"name": "soulbeet_creds", "arguments": {}, "caller": ""}),
+        ];
+        for params in callers {
+            let name = params["name"].clone();
+            let err = handle(&rt, params).await.unwrap_err();
+            assert!(
+                err.contains("только плагину soulbeet-navidrome"),
+                "{name}: {err}"
+            );
+            assert!(!err.contains("tok-") && !err.contains("salt"), "секрет в ошибке: {err}");
+        }
+        assert!(srv.requests().is_empty(), "без легального caller в сеть не ходим");
+        assert!(plugin_calls(&mut rx).is_empty());
     }
 
     #[tokio::test]
