@@ -1022,8 +1022,8 @@ mod tests {
             "wss://music.example.com/api/downloads/updates?snapshot=true"
         );
         assert_eq!(
-            ws_url("http://192.168.1.10:3000"),
-            "ws://192.168.1.10:3000/api/downloads/updates?snapshot=true"
+            ws_url("http://127.0.0.1:3000"),
+            "ws://127.0.0.1:3000/api/downloads/updates?snapshot=true"
         );
     }
 }

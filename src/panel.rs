@@ -1511,7 +1511,7 @@ mod tests {
             "/api/client/bootstrap" => (
                 200,
                 vec![],
-                r#"{"navidrome":{"base_url":"http://192.168.1.53:4533","username":"nd","subsonic_salt":"s","subsonic_token":"t","api_version":"1.16.1","client_name":"Soulbeet"}}"#.into(),
+                r#"{"navidrome":{"base_url":"http://127.0.0.1:4533","username":"nd","subsonic_salt":"s","subsonic_token":"t","api_version":"1.16.1","client_name":"Soulbeet"}}"#.into(),
             ),
             _ => (404, vec![], "not found".into()),
         }
@@ -1527,7 +1527,7 @@ mod tests {
         let m = reply["message"].as_str().unwrap();
         assert!(m.contains("работает"), "{m}");
         assert!(m.contains("owner"), "{m}");
-        assert!(m.contains("192.168.1.53:4533"), "{m}");
+        assert!(m.contains("127.0.0.1:4533"), "{m}");
         for secret in ["pw-secret", "jwt-login", "jwt-enrolled", "ren-owner"] {
             assert!(!m.contains(secret), "секрет {secret} в сообщении: {m}");
         }
