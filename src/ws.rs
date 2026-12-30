@@ -220,8 +220,8 @@ impl WsWorker {
                     }
                 }
             }
-            Err(ApiError::Auth) => {
-                log!("WS: Soulbeet отклонил продление токена (401)");
+            Err(e @ ApiError::Auth { .. }) => {
+                log!("WS: Soulbeet отклонил продление токена: {e}");
                 false
             }
             Err(e) => {
@@ -523,6 +523,7 @@ mod tests {
     use serde_json::{json, Value};
     use std::net::SocketAddr;
     use std::sync::atomic::{AtomicU64, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::{TcpListener, TcpStream};
     use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
     use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, Response};
@@ -914,5 +915,75 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(second, "Bearer tok-new");
+    }
+
+    #[tokio::test]
+    async fn ws_401_refreshes_token_via_http_and_reconnects_with_new_token() {
+        let (listener, url) = test_listener().await;
+        let (auth_tx, mut auth_rx) = mpsc::unbounded_channel::<String>();
+        tokio::spawn(async move {
+            let mut buf = [0u8; 4096];
+            for _ in 0..5 {
+                let Ok((mut stream, _)) = listener.accept().await else { break };
+                // peek не съедает handshake: его нужно отдать accept_hdr_async как есть.
+                let mut head = String::new();
+                for _ in 0..20 {
+                    let n = stream.peek(&mut buf).await.unwrap_or(0);
+                    head = String::from_utf8_lossy(&buf[..n]).to_string();
+                    if head.contains("\r\n\r\n") || n == 0 {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                let lower = head.to_ascii_lowercase();
+                let first = head.lines().next().unwrap_or("");
+                if first.starts_with("POST /api/auth/refresh") {
+                    let _ = stream.read(&mut buf).await;
+                    let body = "{}";
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nSet-Cookie: auth_token=tok-new; HttpOnly; Path=/\r\nX-Soulbeet-Renewal: sec-new\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                } else if first.starts_with("GET /api/downloads/updates")
+                    && lower.contains("authorization: bearer tok-old")
+                {
+                    let resp = "HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                } else if first.starts_with("GET /api/downloads/updates") {
+                    let slot = Arc::new(Mutex::new(String::new()));
+                    let mut ws = accept_capturing_auth(stream, slot.clone()).await;
+                    let _ = auth_tx.send(slot.lock().unwrap().clone());
+                    let _ = ws.next().await;
+                } else {
+                    let _ = stream.shutdown().await;
+                }
+            }
+        });
+
+        let (host, _rx) = FakeHost::new(idle_state());
+        let registry = Arc::new(OrderRegistry::new());
+        let tokens = Arc::new(Mutex::new(tokens_with("tok-old")));
+        let tokens_path = temp_tokens_path();
+        let client = Arc::new(SoulbeetClient::new(&url, ""));
+        WsWorker::spawn(client, registry, host, tokens.clone(), tokens_path.clone());
+
+        let auth = tokio::time::timeout(Duration::from_secs(8), auth_rx.recv())
+            .await
+            .expect("переподключение после 401 не произошло")
+            .unwrap();
+        assert_eq!(auth, "Bearer tok-new", "после 401 воркер должен продлить токен и переподключиться");
+
+        {
+            let stored = tokens.lock().unwrap();
+            let creds = stored.default.as_ref().unwrap();
+            assert_eq!(creds.auth_token, "tok-new");
+            assert_eq!(creds.renewal_secret.as_deref(), Some("sec-new"));
+        }
+        let saved: Tokens = crate::state::load_json(&tokens_path).expect("tokens.json сохранён");
+        assert_eq!(saved.default.unwrap().auth_token, "tok-new");
     }
 }

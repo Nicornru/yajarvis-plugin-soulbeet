@@ -1,10 +1,9 @@
 ﻿//! LLM-инструменты плагина: заказ трека, mood-сессия, статус, импорт, умный плейлист.
 use crate::api::{AcquireStatus, SubsonicCreds};
-use crate::state::{Creds, Tokens};
+use crate::state::Creds;
 use crate::ws::{plugin_call, Order};
-use crate::{Runtime, Value};
+use crate::{events, Runtime, Value};
 use serde_json::json;
-use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 const PLUGIN_CALL_TIMEOUT_MS: u64 = 8_000;
@@ -111,13 +110,9 @@ pub async fn handle(rt: &Runtime, params: Value) -> Result<Value, String> {
     }
 }
 
-/// Seam for Task 9: replace with events::current() (token of the current speaker).
-fn resolve_bearer(tokens: &Arc<Mutex<Tokens>>) -> Option<Creds> {
-    tokens.lock().unwrap().default.clone()
-}
-
-fn require_bearer(rt: &Runtime) -> Result<Creds, String> {
-    resolve_bearer(&rt.tokens).ok_or_else(|| "Soulbeet не привязан: нет токена".to_string())
+/// Токен текущего говорящего (персональная привязка или default владельца).
+fn require_bearer(rt: &Runtime) -> Result<events::Current, String> {
+    events::current_token(rt)
 }
 
 async fn play_ids(rt: &Runtime, ids: &[String], shuffle: Option<bool>) -> Result<Value, String> {
@@ -145,8 +140,8 @@ async fn order(rt: &Runtime, args: &Value) -> Result<Value, String> {
     if on_missing == "nothing" {
         return Ok(json!({"ok": false, "hint": "Скачивание с Soulseek отключено в настройках"}));
     }
-    let creds = require_bearer(rt)?;
-    match rt.api.acquire_and_play(&creds, &artist, &title).await.map_err(|e| e.to_string())? {
+    let cur = require_bearer(rt)?;
+    match rt.api.acquire_and_play(&cur.creds, &artist, &title).await.map_err(|e| cur.api_error(e))? {
         AcquireStatus::AlreadyOwned { navidrome_song_id } => {
             play_ids(rt, std::slice::from_ref(&navidrome_song_id), None).await?;
             Ok(json!({"ok": true, "status": "already_owned", "played": true}))
@@ -157,12 +152,12 @@ async fn order(rt: &Runtime, args: &Value) -> Result<Value, String> {
                 Order {
                     artist: artist.clone(),
                     title,
-                    speaker_user_id: None,
+                    speaker_user_id: cur.speaker_id.clone(),
                     similar_started: false,
                 },
             );
             let mut similar_started = false;
-            if while_downloading == "similar" && start_similar(rt, &creds, &artist).await {
+            if while_downloading == "similar" && start_similar(rt, &cur.creds, &artist).await {
                 rt.orders.mark_similar_started(&request_id);
                 similar_started = true;
             }
@@ -227,12 +222,12 @@ async fn mood(rt: &Runtime, args: &Value) -> Result<Value, String> {
             filter.insert(key.to_string(), v.clone());
         }
     }
-    let creds = require_bearer(rt)?;
+    let cur = require_bearer(rt)?;
     let preview = rt
         .api
-        .vibe_preview(&creds, &Value::Object(filter), 50)
+        .vibe_preview(&cur.creds, &Value::Object(filter), 50)
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| cur.api_error(e))?;
     let count = preview.song_ids.len();
     let title = preview.generated_title.clone();
     if count > 0 {
@@ -264,12 +259,12 @@ async fn status(rt: &Runtime) -> Result<Value, String> {
         .collect();
     let mut import_jobs = Value::Null;
     let mut import_jobs_error: Option<String> = None;
-    match resolve_bearer(&rt.tokens) {
-        Some(creds) => match rt.api.import_jobs(&creds).await {
+    match require_bearer(rt) {
+        Ok(cur) => match rt.api.import_jobs(&cur.creds).await {
             Ok(v) => import_jobs = v,
-            Err(e) => import_jobs_error = Some(e.to_string()),
+            Err(e) => import_jobs_error = Some(cur.api_error(e)),
         },
-        None => import_jobs_error = Some("Soulbeet не привязан: нет токена".into()),
+        Err(e) => import_jobs_error = Some(e),
     }
     let mut out = json!({"ok": true, "orders": orders, "import_jobs": import_jobs});
     if let Some(error) = import_jobs_error {
@@ -283,8 +278,8 @@ async fn import_playlist(rt: &Runtime, args: &Value) -> Result<Value, String> {
     if url.is_empty() {
         return Ok(json!({"ok": false, "hint": "Нужна ссылка на плейлист"}));
     }
-    let creds = require_bearer(rt)?;
-    let preview = rt.api.playlist_import_preview(&creds, &url).await.map_err(|e| e.to_string())?;
+    let cur = require_bearer(rt)?;
+    let preview = rt.api.playlist_import_preview(&cur.creds, &url).await.map_err(|e| cur.api_error(e))?;
     let given_name = args
         .get("name")
         .and_then(Value::as_str)
@@ -301,14 +296,14 @@ async fn import_playlist(rt: &Runtime, args: &Value) -> Result<Value, String> {
         .or(preview_title)
         .unwrap_or_else(|| "Импорт плейлиста".into());
     let tracks = preview.get("tracks").cloned().unwrap_or_else(|| json!([]));
-    let commit = rt.api.playlist_import_commit(&creds, &name, tracks).await.map_err(|e| e.to_string())?;
+    let commit = rt.api.playlist_import_commit(&cur.creds, &name, tracks).await.map_err(|e| cur.api_error(e))?;
     let raw_outcomes = commit
         .get("outcomes")
         .map(Value::to_string)
         .unwrap_or_else(|| "null".into());
     log!(
         "tools: import commit outcomes: {}",
-        crate::ws::scrub(&raw_outcomes, &creds.auth_token)
+        crate::ws::scrub(&raw_outcomes, &cur.creds.auth_token)
     );
     let (in_library, queued, refused) = import_counts(&commit);
     Ok(json!({
@@ -386,8 +381,8 @@ async fn smart_playlist(rt: &Runtime, args: &Value) -> Result<Value, String> {
     if tracks.is_empty() {
         return Ok(json!({"ok": false, "missing": [], "ignored": ignored}));
     }
-    let creds = require_bearer(rt)?;
-    let sub: SubsonicCreds = rt.api.bootstrap(&creds).await.map_err(|e| e.to_string())?;
+    let cur = require_bearer(rt)?;
+    let sub: SubsonicCreds = rt.api.bootstrap(&cur.creds).await.map_err(|e| cur.api_error(e))?;
     let mut confirmed: Vec<String> = Vec::new();
     let mut seen = std::collections::HashSet::new();
     let mut missing: Vec<Value> = Vec::new();
@@ -432,6 +427,7 @@ mod tests {
     use std::collections::HashMap;
     use std::net::SocketAddr;
     use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::{Arc, Mutex};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
     use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};

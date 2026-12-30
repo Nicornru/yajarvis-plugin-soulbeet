@@ -14,6 +14,7 @@ macro_rules! log {
 
 mod ws;
 mod tools;
+mod events;
 
 #[derive(Clone, serde::Deserialize)]
 #[serde(default)]
@@ -65,6 +66,8 @@ struct Runtime {
     dir: PathBuf,
     cfg: RwLock<Settings>,
     tokens: Arc<Mutex<state::Tokens>>,
+    /// voiceprint-id последнего уверенного говорящего (dialog.speaker).
+    speaker: Mutex<Option<String>>,
     api: Arc<api::SoulbeetClient>,
     orders: Arc<ws::OrderRegistry>,
     host: Arc<dyn ws::Host>,
@@ -79,6 +82,7 @@ impl Runtime {
             dir,
             cfg: RwLock::new(cfg),
             tokens: Arc::new(Mutex::new(tokens)),
+            speaker: Mutex::new(None),
             api: Arc::new(api),
             orders: Arc::new(ws::OrderRegistry::new()),
             host,
@@ -113,6 +117,7 @@ impl Plugin for SoulbeetPlugin {
         Box::pin(async move {
             match method.as_str() {
                 "tool" => tools::handle(&rt, params).await,
+                "event" => events::handle(&rt, params),
                 _ => Err("неизвестный метод".into()),
             }
         })
@@ -121,7 +126,7 @@ impl Plugin for SoulbeetPlugin {
     fn stop(&self) {}
 }
 
-/// Фоновые воркеры: WebSocket событий загрузок Soulbeet (refresh токенов — Task 9).
+/// Фоновые воркеры: WebSocket событий загрузок Soulbeet и продление токенов раз в сутки.
 fn spawn_workers(rt: Arc<Runtime>, host: HostLink) {
     ws::WsWorker::spawn(
         rt.api.clone(),
@@ -130,6 +135,7 @@ fn spawn_workers(rt: Arc<Runtime>, host: HostLink) {
         rt.tokens.clone(),
         rt.dir.join("tokens.json"),
     );
+    events::spawn_refresher(rt.api.clone(), rt.tokens.clone(), rt.dir.join("tokens.json"));
 }
 
 #[tokio::main(flavor = "current_thread")]
@@ -170,6 +176,37 @@ mod tests {
         fn call<'a>(&'a self, _method: &'a str, _params: Value, _timeout: Duration) -> ws::HostFut<'a> {
             Box::pin(async { Ok(Value::Null) })
         }
+    }
+
+    #[tokio::test]
+    async fn event_request_routes_dialog_speaker_to_state() {
+        let dir = std::env::temp_dir().join(format!("soulbeet-main-event-test-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let rt = Arc::new(Runtime::new(dir, &Map::new(), Arc::new(NoopHost)));
+        let creds = |username: &str| state::Creds {
+            auth_token: "t".into(),
+            renewal_secret: None,
+            username: username.into(),
+            user_id: "u-1".into(),
+            exp_at: 0,
+        };
+        {
+            let mut tokens = rt.tokens.lock().unwrap();
+            tokens.default = Some(creds("owner"));
+            tokens.bound.insert("vp-1".into(), creds("alice"));
+        }
+        let plugin = SoulbeetPlugin { rt: rt.clone() };
+        let payload = serde_json::json!({
+            "type": "dialog.speaker",
+            "speaker": {"id": "vp-1", "name": "Алиса", "profile_id": "p1", "score": 0.9, "confident": true}
+        });
+        assert!(plugin.request("event", payload).await.is_ok());
+        assert_eq!(events::current_token(&rt).unwrap().speaker_id.as_deref(), Some("vp-1"));
+        let reset = serde_json::json!({"type": "dialog.speaker", "speaker": null});
+        assert!(plugin.request("event", reset).await.is_ok());
+        let cur = events::current_token(&rt).unwrap();
+        assert!(cur.speaker_id.is_none());
+        assert_eq!(cur.creds.username, "owner");
     }
 
     #[tokio::test]

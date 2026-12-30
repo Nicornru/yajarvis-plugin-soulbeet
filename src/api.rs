@@ -16,7 +16,7 @@ const TIMEOUT_SECS: u64 = 25;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum ApiError {
-    Auth,
+    Auth { username: String },
     Server { code: u16, message: String },
     Net(String),
     Url(String),
@@ -25,7 +25,10 @@ pub enum ApiError {
 impl std::fmt::Display for ApiError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            ApiError::Auth => write!(f, "нужна повторная привязка Soulbeet (401)"),
+            ApiError::Auth { username } if !username.is_empty() => {
+                write!(f, "Soulbeet: пользователя {username} нужно перепривязать (401)")
+            }
+            ApiError::Auth { .. } => write!(f, "нужна повторная привязка Soulbeet (401)"),
             ApiError::Server { code, message } => write!(f, "Soulbeet HTTP {code}: {message}"),
             ApiError::Net(m) => write!(f, "нет связи с Soulbeet: {m}"),
             ApiError::Url(m) => write!(f, "адрес Soulbeet: {m}"),
@@ -203,6 +206,8 @@ struct ReqSpec {
     path: String,
     body: Option<Value>,
     bearer: Option<String>,
+    /// Чей токен в bearer — для явной ошибки 401 (перепривязка пользователя).
+    username: Option<String>,
     headers: Vec<(String, String)>,
     secrets: Vec<String>,
 }
@@ -286,7 +291,7 @@ impl SoulbeetClient {
                 }
             };
             if status == 401 {
-                return Err(ApiError::Auth);
+                return Err(ApiError::Auth { username: spec.username.clone().unwrap_or_default() });
             }
             if !(200..300).contains(&status) {
                 return Err(match server_error(status, &text) {
@@ -320,6 +325,7 @@ impl SoulbeetClient {
             path: path.to_string(),
             body,
             bearer: Some(creds.auth_token.clone()),
+            username: Some(creds.username.clone()),
             headers: vec![],
             secrets: Self::secrets_for(creds),
         };
@@ -343,6 +349,7 @@ impl SoulbeetClient {
             path: "/api/auth/refresh".to_string(),
             body: Some(json!({})),
             bearer: Some(creds.auth_token.clone()),
+            username: Some(creds.username.clone()),
             headers,
             secrets: Self::secrets_for(creds),
         };
@@ -371,12 +378,13 @@ impl SoulbeetClient {
             path: "/api/auth/login".to_string(),
             body: Some(json!({"username": username, "password": password})),
             bearer: None,
+            username: None,
             headers: vec![],
             secrets: vec![password.to_string()],
         };
         let reply = match self.send(spec).await {
             Ok(r) => r,
-            Err(ApiError::Auth) => {
+            Err(ApiError::Auth { .. }) => {
                 // Вход без Bearer: 401 — неверный пароль, а не протухшая привязка.
                 return Err(ApiError::Server { code: 401, message: "неверный логин или пароль".into() });
             }
@@ -403,12 +411,13 @@ impl SoulbeetClient {
             path: "/api/auth/pairing/redeem".to_string(),
             body: Some(json!({"token": code, "device_name": device_name})),
             bearer: None,
+            username: None,
             headers: vec![],
             secrets: vec![code.to_string()],
         };
         let reply = match self.send(spec).await {
             Ok(r) => r,
-            Err(ApiError::Auth) => {
+            Err(ApiError::Auth { .. }) => {
                 // Привязка без Bearer: 401 — неверный или просроченный код, а не протухшая привязка.
                 return Err(ApiError::Server { code: 401, message: "неверный или просроченный код привязки".into() });
             }
@@ -845,7 +854,7 @@ mod tests {
         let srv = MockServer::start(|_| (401, vec![], "Session ended: sign in again".into())).await;
         let client = SoulbeetClient::new("", &srv.url);
         let err = client.import_jobs(&creds(&fake_jwt(EXP))).await.unwrap_err();
-        assert_eq!(err, ApiError::Auth);
+        assert_eq!(err, ApiError::Auth { username: "alice".into() });
     }
 
     #[tokio::test]
