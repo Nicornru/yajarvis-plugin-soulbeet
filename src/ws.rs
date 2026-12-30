@@ -285,6 +285,10 @@ impl WsWorker {
         for job in jobs {
             collect_request_ids(job, &mut live);
         }
+        if !jobs.is_empty() && live.is_empty() {
+            log!("WS: Snapshot без request_id — заказы не сбрасываю");
+            return;
+        }
         let removed = self.registry.retain_live(&live);
         log!("WS: Snapshot: живых заказов {}, снято {}", live.len(), removed);
     }
@@ -299,9 +303,12 @@ impl WsWorker {
         let stage = payload.get("stage").cloned().unwrap_or(Value::Null);
         let (stage_name, stage_data) = match &stage {
             Value::String(s) => (s.as_str(), None),
-            Value::Object(m) => match m.iter().next() {
-                Some((k, v)) => (k.as_str(), Some(v)),
-                None => return,
+            Value::Object(m) => match m.get("stage").and_then(Value::as_str) {
+                Some(s) => (s, Some(&stage)),
+                None => match m.iter().next() {
+                    Some((k, v)) => (k.as_str(), Some(v)),
+                    None => return,
+                },
             },
             _ => return,
         };
@@ -683,6 +690,38 @@ mod tests {
             "title": title,
             "stage": {"ready": {"navidrome_song_id": song_id, "codec": "flac"}}
         }})
+    }
+
+    #[tokio::test]
+    async fn server_stage_object_shape_plays_ready_song() {
+        let (listener, url) = test_listener().await;
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = accept_async(stream).await.unwrap();
+            let frame = json!({"AcquireAndPlay": {
+                "request_id": "req-real",
+                "artist": "Кино",
+                "title": "Группа крови",
+                "recording_mbid": null,
+                "stage": {"stage": "ready", "navidrome_song_id": "song-real", "codec": "flac"}
+            }});
+            send_frame(&mut ws, frame).await;
+            let _ = ws.next().await;
+        });
+
+        let (host, mut rx) = FakeHost::new(idle_state());
+        let registry = Arc::new(OrderRegistry::new());
+        registry.insert("req-real".into(), order("Кино", "Группа крови", false));
+        let tokens = Arc::new(Mutex::new(tokens_with("tok-1")));
+        spawn_worker(&url, registry.clone(), host, tokens);
+
+        let calls = collect_until(&mut rx, |c| c.say() == Some("Скачалось, включаю")).await;
+        let play = calls
+            .iter()
+            .find(|c| c.tool() == Some("play_ids"))
+            .expect("play_ids");
+        assert_eq!(play.params["arguments"]["ids"], json!(["song-real"]));
+        assert!(registry.is_empty());
     }
 
     fn failed_event(request_id: &str, artist: &str, title: &str) -> Value {
