@@ -2,7 +2,6 @@
 //! над Bearer на сервере и ломает схему), продление токена, failover LAN→public.
 use crate::state::Creds;
 use base64::Engine;
-use md5::Md5;
 use reqwest::header::{HeaderMap, SET_COOKIE};
 use reqwest::Method;
 use serde::{Deserialize, Serialize};
@@ -529,19 +528,18 @@ impl SoulbeetClient {
         })
     }
 
-    /// Subsonic search3 напрямую с Navidrome: t=md5(token+salt), s=salt, как в navidrome-плагине.
+    /// Subsonic search3 через base_url из bootstrap: Soulbeet уже отдаёт готовый t и salt.
     pub async fn search3(&self, subsonic: &SubsonicCreds, query: &str) -> Result<Vec<Track>, ApiError> {
         let base = subsonic.base_url.trim().trim_end_matches('/');
         if base.is_empty() {
             return Err(ApiError::Url("не задан base_url Navidrome".into()));
         }
-        let md5_token = format!("{:x}", Md5::digest(format!("{}{}", subsonic.subsonic_token, subsonic.subsonic_salt)));
-        let secrets = vec![subsonic.subsonic_token.clone(), md5_token.clone()];
+        let secrets = vec![subsonic.subsonic_token.clone()];
         let api_version = if subsonic.api_version.is_empty() { "1.16.1" } else { &subsonic.api_version };
         let client_name = if subsonic.client_name.is_empty() { "YaJarvis" } else { &subsonic.client_name };
         let params = [
             ("u", subsonic.username.as_str()),
-            ("t", md5_token.as_str()),
+            ("t", subsonic.subsonic_token.as_str()),
             ("s", subsonic.subsonic_salt.as_str()),
             ("v", api_version),
             ("c", client_name),
@@ -606,7 +604,6 @@ fn header_like_str(v: Option<&Value>) -> Option<String> {
 mod tests {
     use super::*;
     use base64::Engine;
-    use md5::Md5;
     use serde_json::json;
     use sha2::Sha256;
     use std::collections::HashMap;
@@ -998,7 +995,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn bootstrap_and_search3_use_subsonic_md5_auth() {
+    async fn bootstrap_and_search3_use_subsonic_token_auth() {
         let srv = MockServer::start(|req| match req.path.as_str() {
             "/api/client/bootstrap" => {
                 let host = req.headers.get("host").cloned().unwrap_or_default();
@@ -1045,8 +1042,7 @@ mod tests {
         assert_eq!(params.get("c").map(String::as_str), Some("Soulbeet"));
         assert_eq!(params.get("f").map(String::as_str), Some("json"));
         assert_eq!(params.get("query").map(String::as_str), Some("Artist%20A%20%26%20Co"));
-        let expected = format!("{:x}", Md5::digest(b"toks4lt"));
-        assert_eq!(params.get("t").map(String::as_str), Some(expected.as_str()));
+        assert_eq!(params.get("t").map(String::as_str), Some("tok"));
         assert!(!search.headers.contains_key("authorization"));
     }
 
