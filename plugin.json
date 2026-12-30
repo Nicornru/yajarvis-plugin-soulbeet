@@ -1,0 +1,89 @@
+{
+  "id": "soulbeet",
+  "name": "Soulbeet",
+  "version": "0.1.0",
+  "description": "Музыка из Soulseek через Soulbeet: находит и заказывает треки, скачивает в фоне и включает, когда готово, подбирает настроение и волну, импортирует плейлисты.",
+  "author": "Nicornru",
+  "kind": "rust",
+  "arch": "arm64",
+  "main": "soulbeet",
+  "api": 2,
+  "category": "media",
+  "min_core": "0.11.9",
+  "provides": ["tools", "events"],
+  "permissions": ["tools", "events", "plugins"],
+  "settings": [
+    {
+      "key": "url_lan",
+      "label": "Адрес Soulbeet в локальной сети",
+      "type": "text",
+      "hint": "Например, http://192.168.1.10:3000. Используется первым, если недоступен — внешний адрес."
+    },
+    {
+      "key": "url_public",
+      "label": "Внешний адрес Soulbeet",
+      "type": "text",
+      "hint": "HTTPS-адрес, например https://soulbeet.example.com. Нужен, когда колонка не в домашней сети."
+    },
+    {
+      "key": "pairing_code",
+      "label": "Код привязки Soulbeet",
+      "type": "password",
+      "hint": "Одноразовый код из веб-клиента Soulbeet. Если указан, вход выполняется по коду без пароля."
+    },
+    {
+      "key": "username",
+      "label": "Логин Soulbeet",
+      "type": "text",
+      "hint": "Аккаунт владельца по умолчанию: заказы и запросы без персональной привязки идут в него."
+    },
+    {
+      "key": "password",
+      "label": "Пароль Soulbeet",
+      "type": "password",
+      "hint": "Пароль аккаунта владельца. Используется для входа и продления токена."
+    },
+    {
+      "key": "on_missing",
+      "label": "Если трека нет в библиотеке",
+      "type": "select",
+      "options": ["ask", "always", "nothing"],
+      "option_labels": {
+        "ask": "Спрашивать подтверждение",
+        "always": "Скачивать сразу",
+        "nothing": "Не скачивать"
+      },
+      "default": "ask",
+      "hint": "Что делать, когда ассистент просит включить трек, которого нет в Navidrome."
+    },
+    {
+      "key": "while_downloading",
+      "label": "Пока трек скачивается",
+      "type": "select",
+      "options": ["similar", "silent", "ask"],
+      "option_labels": {
+        "similar": "Включить похожее",
+        "silent": "Молча ждать",
+        "ask": "Спросить, включить ли похожее"
+      },
+      "default": "similar",
+      "hint": "Что играет, пока Soulbeet ищет и скачивает заказанный трек."
+    },
+    {
+      "key": "smart_playlist_enabled",
+      "label": "Умный плейлист",
+      "type": "bool",
+      "default": false,
+      "hint": "Разрешить ассистенту собирать очередь из предложенных им треков, проверяя их в Navidrome."
+    },
+    {
+      "key": "smart_playlist_length",
+      "label": "Длина умного плейлиста, треков",
+      "type": "number",
+      "default": 15,
+      "min": 1,
+      "max": 30,
+      "hint": "Сколько треков максимум ставить в очередь за один умный плейлист."
+    }
+  ]
+}
