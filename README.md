@@ -57,7 +57,8 @@ ZIP из GitHub Releases ставится и обновляется через �
 
 - `jarvis-plugin-arm64.zip` — станции arm64 (aarch64/musl);
 - `jarvis-plugin-armv7.zip` — станции armv7 (armhf/musl);
-- `jarvis-plugin-android-arm64.zip` — станции на Android (Станция 1 и др.).
+- `jarvis-plugin-android-arm64.zip` — Станция 1 (Android, форк ядра `android-station1`:
+  он принимает `arch: "android-arm64"`; стоковое ядро — только `arm64`/`armv7`).
 
 В ZIP лежат `plugin.json` (с подставленным `arch`), бинарник `soulbeet` и
 `icon.svg`. После установки заполните настройки и нажмите «Проверить
