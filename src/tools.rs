@@ -14,13 +14,13 @@ pub fn schemas() -> Vec<Value> {
         json!({
             "type": "function",
             "name": "soulbeet_order",
-            "description": "Заказать трек в Soulbeet (Soulseek) и включить его, когда он скачается. Вызывай только после явного согласия пользователя скачать трек; user_confirmed=true — только если пользователь подтвердил.",
+            "description": "Заказать отсутствующий трек в Soulbeet (Soulseek) и включить его, когда он скачается. Если play_music не нашёл трек в Navidrome, вызови soulbeet_order с исполнителем и названием из запроса и user_confirmed=false — инструмент сам скажет, можно ли качать сразу или сначала нужно спросить разрешение. С user_confirmed=true вызывай только после явного согласия пользователя скачать трек с Soulseek.",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "artist": {"type": "string", "description": "Исполнитель"},
+                    "artist": {"type": "string", "description": "Исполнитель (выдели из запроса пользователя)"},
                     "title": {"type": "string", "description": "Название трека"},
-                    "user_confirmed": {"type": "boolean", "description": "Пользователь явно подтвердил скачивание с Soulseek"}
+                    "user_confirmed": {"type": "boolean", "description": "Пользователь явно согласился скачать трек с Soulseek (false — согласия ещё нет)"}
                 },
                 "required": ["artist", "title", "user_confirmed"]
             }
@@ -135,7 +135,7 @@ async fn order(rt: &Runtime, args: &Value) -> Result<Value, String> {
         (cfg.on_missing.clone(), cfg.while_downloading.clone())
     };
     if on_missing == "ask" && !confirmed {
-        return Ok(json!({"ok": false, "hint": "Сначала спроси пользователя, скачать ли трек с Soulseek"}));
+        return Ok(json!({"ok": false, "hint": "Спроси пользователя, скачать ли этот трек с Soulseek; после «да» вызови soulbeet_order с user_confirmed=true"}));
     }
     if on_missing == "nothing" {
         return Ok(json!({"ok": false, "hint": "Скачивание с Soulseek отключено в настройках"}));
@@ -609,7 +609,10 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(reply["ok"], false);
-        assert_eq!(reply["hint"], "Сначала спроси пользователя, скачать ли трек с Soulseek");
+        assert_eq!(
+            reply["hint"],
+            "Спроси пользователя, скачать ли этот трек с Soulseek; после «да» вызови soulbeet_order с user_confirmed=true"
+        );
         assert!(srv.requests().is_empty(), "в режиме ask без подтверждения нельзя звать Soulbeet");
         assert!(plugin_calls(&mut rx).is_empty());
         assert!(rt.orders.is_empty());
