@@ -15,6 +15,7 @@ macro_rules! log {
 mod ws;
 mod tools;
 mod events;
+mod panel;
 
 #[derive(Clone, serde::Deserialize)]
 #[serde(default)]
@@ -71,6 +72,8 @@ struct Runtime {
     api: Arc<api::SoulbeetClient>,
     orders: Arc<ws::OrderRegistry>,
     host: Arc<dyn ws::Host>,
+    /// Незавершённые шаги панельных визардов и кэш для виджета «Библиотека».
+    panel: panel::Panel,
 }
 
 impl Runtime {
@@ -86,6 +89,7 @@ impl Runtime {
             api: Arc::new(api),
             orders: Arc::new(ws::OrderRegistry::new()),
             host,
+            panel: panel::Panel::default(),
         }
     }
 }
@@ -118,6 +122,9 @@ impl Plugin for SoulbeetPlugin {
             match method.as_str() {
                 "tool" => tools::handle(&rt, params).await,
                 "event" => events::handle(&rt, params),
+                "panel.action" => panel::action(&rt, params).await,
+                "panel.widget.render" => panel::widget_render(&rt, params).await,
+                "panel.widget.action" => panel::widget_action(&rt, params),
                 _ => Err("неизвестный метод".into()),
             }
         })
@@ -217,5 +224,36 @@ mod tests {
         let plugin = SoulbeetPlugin { rt };
         let err = plugin.request("bogus", Value::Null).await.err().expect("неизвестный метод должен быть ошибкой");
         assert_eq!(err, "неизвестный метод");
+    }
+
+    #[tokio::test]
+    async fn panel_request_methods_route() {
+        let dir = std::env::temp_dir().join(format!("soulbeet-main-panel-test-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let rt = Arc::new(Runtime::new(dir, &Map::new(), Arc::new(NoopHost)));
+        let plugin = SoulbeetPlugin { rt };
+        let reply = plugin
+            .request("panel.action", serde_json::json!({"action": "list-bindings", "step": "", "value": ""}))
+            .await
+            .expect("panel.action");
+        assert_eq!(reply["message"], "Привязок нет.");
+        let view = plugin
+            .request("panel.widget.render", serde_json::json!({"id": "stat", "config": {}}))
+            .await
+            .expect("panel.widget.render");
+        assert_eq!(view["title"], "Библиотека");
+        assert!(view["blocks"].as_array().unwrap().is_empty());
+        let err = plugin
+            .request("panel.widget.action", serde_json::json!({"id": "stat", "action": "reset"}))
+            .await
+            .err()
+            .expect("у виджетов нет действий");
+        assert!(err.contains("неизвестное действие"));
+        let err = plugin
+            .request("panel.action", serde_json::json!({"action": "bogus", "step": "", "value": ""}))
+            .await
+            .err()
+            .expect("неизвестное действие");
+        assert!(err.contains("неизвестное действие"));
     }
 }

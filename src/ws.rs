@@ -30,6 +30,8 @@ pub struct Order {
     #[allow(dead_code)] // читают инструменты задач 8–9
     pub speaker_user_id: Option<String>,
     pub similar_started: bool,
+    /// Последняя стадия AcquireAndPlay (acquiring/importing/indexing) для виджета прогресса.
+    pub stage: String,
 }
 
 #[derive(Default)]
@@ -58,6 +60,12 @@ impl OrderRegistry {
     pub fn mark_similar_started(&self, request_id: &str) {
         if let Some(order) = self.orders.lock().unwrap().get_mut(request_id) {
             order.similar_started = true;
+        }
+    }
+
+    pub fn mark_stage(&self, request_id: &str, stage: &str) {
+        if let Some(order) = self.orders.lock().unwrap().get_mut(request_id) {
+            order.stage = stage.to_string();
         }
     }
 
@@ -340,6 +348,7 @@ impl WsWorker {
                 };
                 self.say(&text).await;
             }
+            "acquiring" | "importing" | "indexing" => self.registry.mark_stage(&request_id, stage_name),
             _ => {}
         }
     }
@@ -614,6 +623,7 @@ mod tests {
             title: title.into(),
             speaker_user_id: None,
             similar_started,
+            stage: "acquiring".into(),
         }
     }
 

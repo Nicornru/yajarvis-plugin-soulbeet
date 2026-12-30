@@ -12,6 +12,30 @@
   "min_core": "0.11.9",
   "provides": ["tools", "events"],
   "permissions": ["tools", "events", "plugins", "say"],
+  "actions": [
+    { "id": "check-connection", "label": "Проверить соединение" },
+    { "id": "downloads-status", "label": "Статус загрузок" },
+    { "id": "import-playlist", "label": "Импортировать плейлист" },
+    { "id": "bind-user", "label": "Привязать пользователя" },
+    { "id": "list-bindings", "label": "Привязки" },
+    { "id": "unbind-user", "label": "Отвязать пользователя" }
+  ],
+  "widgets": [
+    {
+      "id": "progress",
+      "title": "Загрузки",
+      "description": "Прогресс активных заказов и импорта плейлистов",
+      "default_size": "md",
+      "refresh_s": 15
+    },
+    {
+      "id": "stat",
+      "title": "Библиотека",
+      "description": "Сколько треков нашлось в последней подборке настроения",
+      "default_size": "sm",
+      "refresh_s": 60
+    }
+  ],
   "settings": [
     {
       "key": "url_lan",

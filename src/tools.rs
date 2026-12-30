@@ -154,6 +154,7 @@ async fn order(rt: &Runtime, args: &Value) -> Result<Value, String> {
                     title,
                     speaker_user_id: cur.speaker_id.clone(),
                     similar_started: false,
+                    stage: "acquiring".into(),
                 },
             );
             let mut similar_started = false;
@@ -228,6 +229,7 @@ async fn mood(rt: &Runtime, args: &Value) -> Result<Value, String> {
         .vibe_preview(&cur.creds, &Value::Object(filter), 50)
         .await
         .map_err(|e| cur.api_error(e))?;
+    rt.panel.set_library_count(preview.matching_count, preview.generated_title.clone());
     let count = preview.song_ids.len();
     let title = preview.generated_title.clone();
     if count > 0 {
@@ -316,7 +318,7 @@ async fn import_playlist(rt: &Runtime, args: &Value) -> Result<Value, String> {
     }))
 }
 
-fn import_counts(commit: &Value) -> (u64, u64, u64) {
+pub(crate) fn import_counts(commit: &Value) -> (u64, u64, u64) {
     let mut in_library = 0u64;
     let mut queued = 0u64;
     let mut refused = 0u64;
@@ -994,6 +996,7 @@ mod tests {
                 title: "Группа крови".into(),
                 speaker_user_id: None,
                 similar_started: false,
+                stage: "acquiring".into(),
             },
         );
         let reply = handle(&rt, tool_call("downloads_status", json!({}))).await.unwrap();
