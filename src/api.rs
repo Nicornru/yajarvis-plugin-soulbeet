@@ -404,39 +404,6 @@ impl SoulbeetClient {
         self.enroll(creds).await
     }
 
-    pub async fn redeem_pairing(&self, code: &str, device_name: &str) -> Result<Creds, ApiError> {
-        let spec = ReqSpec {
-            method: Method::POST,
-            path: "/api/auth/pairing/redeem".to_string(),
-            body: Some(json!({"token": code, "device_name": device_name})),
-            bearer: None,
-            username: None,
-            headers: vec![],
-            secrets: vec![code.to_string()],
-        };
-        let reply = match self.send(spec).await {
-            Ok(r) => r,
-            Err(ApiError::Auth { .. }) => {
-                // Привязка без Bearer: 401 — неверный или просроченный код, а не протухшая привязка.
-                return Err(ApiError::Server { code: 401, message: "неверный или просроченный код привязки".into() });
-            }
-            Err(e) => return Err(e),
-        };
-        let body: Value = serde_json::from_str(&reply.text).unwrap_or(Value::Null);
-        let token = value_string(body.get("auth_token")).ok_or_else(|| ApiError::Server {
-            code: reply.status,
-            message: "ответ привязки без auth_token".into(),
-        })?;
-        let creds = Creds {
-            exp_at: jwt_exp(&token),
-            auth_token: token,
-            renewal_secret: None,
-            username: value_string(body.get("username")).unwrap_or_default(),
-            user_id: value_string(body.get("user_id")).unwrap_or_default(),
-        };
-        self.enroll(creds).await
-    }
-
     pub async fn refresh(&self, creds: &Creds) -> Result<Creds, ApiError> {
         let reply = self.refresh_with(creds, false).await?;
         let mut out = creds.clone();
@@ -891,46 +858,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn redeem_pairing_reads_token_from_body_then_enrolls() {
-        let jwt1 = fake_jwt(1_000);
-        let jwt2 = fake_jwt(EXP);
-        let srv = MockServer::start({
-            let jwt1 = jwt1.clone();
-            let jwt2 = jwt2.clone();
-            move |req| match req.path.as_str() {
-                "/api/auth/pairing/redeem" => (
-                    200,
-                    vec![],
-                    format!(r#"{{"auth_token":"{jwt1}","auth_kind":"bearer","user_id":"u-2","username":"bob","role":"user"}}"#),
-                ),
-                "/api/auth/refresh" => (
-                    200,
-                    vec![set_cookie("auth_token", &jwt2), ("X-Soulbeet-Renewal".into(), "sec-pair".into())],
-                    "{}".into(),
-                ),
-                _ => (404, vec![], "not found".into()),
-            }
-        })
-        .await;
-        let client = SoulbeetClient::new(&srv.url, "");
-        let c = client.redeem_pairing("CODE-1", "YaJarvis").await.expect("redeem");
-
-        assert_eq!(c.auth_token, jwt2);
-        assert_eq!(c.renewal_secret.as_deref(), Some("sec-pair"));
-        assert_eq!(c.username, "bob");
-        assert_eq!(c.user_id, "u-2");
-        assert_eq!(c.exp_at, EXP);
-
-        let reqs = srv.requests();
-        assert_eq!(reqs.len(), 2);
-        let body: Value = serde_json::from_str(&reqs[0].body).unwrap();
-        assert_eq!(body, json!({"token": "CODE-1", "device_name": "YaJarvis"}));
-        assert_eq!(reqs[1].headers.get("authorization"), Some(&format!("Bearer {jwt1}")));
-        assert_eq!(reqs[1].headers.get("x-soulbeet-session").map(String::as_str), Some("renewable"));
-        assert!(!reqs[1].headers.contains_key("cookie"));
-    }
-
-    #[tokio::test]
     async fn acquire_and_play_parses_already_owned_and_started() {
         let srv = MockServer::start(|req| {
             if req.body.contains("Owned") {
@@ -1129,16 +1056,5 @@ mod tests {
         };
         let err = client.search3(&sub, "Кино").await.unwrap_err();
         assert!(matches!(err, ApiError::Server { code: 401, .. }), "err: {err:?}");
-    }
-
-    #[tokio::test]
-    async fn redeem_pairing_401_is_server_error_not_auth() {
-        let srv = MockServer::start(|_| (401, vec![], "Session ended: sign in again".into())).await;
-        let client = SoulbeetClient::new(&srv.url, "");
-        let err = client.redeem_pairing("BAD-CODE", "YaJarvis").await.err().expect("401 при привязке");
-        assert_eq!(
-            err,
-            ApiError::Server { code: 401, message: "неверный или просроченный код привязки".into() }
-        );
     }
 }

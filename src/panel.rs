@@ -25,7 +25,7 @@ const MAX_OPTIONS: usize = 100;
 #[derive(Clone)]
 enum Pending {
     Import { creds: Creds, speaker_id: Option<String>, name: String, tracks: Value },
-    Bind { user_id: String, user_name: String },
+    Bind { user_id: String, user_name: String, login: Option<String> },
 }
 
 #[derive(Clone)]
@@ -174,29 +174,20 @@ async fn check_connection_inner(rt: &Runtime) -> String {
     let creds = match creds {
         Some(c) => c,
         None => {
-            let (pairing, username, password) = {
+            let (username, password) = {
                 let cfg = rt.cfg.read().unwrap();
-                (
-                    nonempty_opt(&cfg.pairing_code),
-                    nonempty_opt(&cfg.username),
-                    nonempty_opt(&cfg.password),
-                )
+                (nonempty_opt(&cfg.username), nonempty_opt(&cfg.password))
             };
-            let fresh = if let Some(code) = pairing {
-                match api.redeem_pairing(&code, "YaJarvis").await {
-                    Ok(c) => Ok(c),
-                    Err(e) => Err(scrub(&e.to_string(), &[&code])),
-                }
-            } else if let (Some(u), Some(p)) = (username, password) {
+            let fresh = if let (Some(u), Some(p)) = (username, password) {
                 match api.login(&u, &p).await {
                     Ok(c) => Ok(c),
                     Err(e) => Err(scrub(&e.to_string(), &[&p])),
                 }
             } else {
                 return if had_token {
-                    "Проверка соединения не удалась: токен Soulbeet недействителен (401), а логин/пароль или код привязки в настройках не заданы".into()
+                    "Проверка соединения не удалась: токен Soulbeet недействителен (401), а логин/пароль в настройках не заданы".into()
                 } else {
-                    "Soulbeet не привязан: нет токена, а логин/пароль или код привязки в настройках не заданы".into()
+                    "Soulbeet не привязан: нет токена, а логин/пароль в настройках не заданы".into()
                 };
             };
             let c = match fresh {
@@ -476,22 +467,46 @@ async fn bind_user(rt: &Runtime, step: &str, value: &str) -> Value {
                 Pending::Bind {
                     user_id: user.id.clone(),
                     user_name: user_name.clone(),
+                    login: None,
                 },
             );
-            let label = format!("Код привязки Soulbeet для {}", one_line(&user_name, 60));
-            prompt("code", "password", &label, None, "")
+            let label = format!("Логин Soulbeet для {}", one_line(&user_name, 60));
+            prompt("login", "text", &label, None, "")
         }
-        "code" => {
-            let Some(Pending::Bind { user_id, user_name }) = rt.panel.get_pending(KEY) else {
+        "login" => {
+            let Some(Pending::Bind { user_id, user_name, .. }) = rt.panel.get_pending(KEY) else {
                 return msg("Сессия привязки истекла, начните действие заново");
             };
-            let label = format!("Код привязки Soulbeet для {}", one_line(&user_name, 60));
-            let code = value.trim();
-            if code.is_empty() {
-                return prompt("code", "password", &label, None, "Код привязки не указан");
+            let label = format!("Логин Soulbeet для {}", one_line(&user_name, 60));
+            let login = value.trim();
+            if login.is_empty() {
+                return prompt("login", "text", &label, None, "Логин не указан");
             }
-            let device = format!("YaJarvis: {}", one_line(&user_name, 60));
-            let result = tokio::time::timeout(ACTION_TIMEOUT, rt.api.redeem_pairing(code, &device)).await;
+            rt.panel.set_pending(
+                KEY,
+                Pending::Bind {
+                    user_id,
+                    user_name: user_name.clone(),
+                    login: Some(login.to_string()),
+                },
+            );
+            let label = format!("Пароль Soulbeet для {}", one_line(&user_name, 60));
+            prompt("password", "password", &label, None, "")
+        }
+        "password" => {
+            let Some(Pending::Bind { user_id, user_name, login }) = rt.panel.get_pending(KEY) else {
+                return msg("Сессия привязки истекла, начните действие заново");
+            };
+            let Some(login) = login else {
+                rt.panel.clear_pending(KEY);
+                return msg("Сессия привязки истекла, начните действие заново");
+            };
+            let label = format!("Пароль Soulbeet для {}", one_line(&user_name, 60));
+            let password = value.trim();
+            if password.is_empty() {
+                return prompt("password", "password", &label, None, "Пароль не указан");
+            }
+            let result = tokio::time::timeout(ACTION_TIMEOUT, rt.api.login(&login, password)).await;
             match result {
                 Ok(Ok(creds)) => {
                     rt.panel.take_pending(KEY);
@@ -525,15 +540,15 @@ async fn bind_user(rt: &Runtime, step: &str, value: &str) -> Value {
                     msg(&text)
                 }
                 Ok(Err(e)) => {
-                    let text = format!("Не удалось привязать: {}", scrub(&e.to_string(), &[code]));
-                    prompt("code", "password", &label, None, &text)
+                    let text = format!("Не удалось привязать: {}", scrub(&e.to_string(), &[password]));
+                    prompt("password", "password", &label, None, &text)
                 }
                 Err(_) => prompt(
-                    "code",
+                    "password",
                     "password",
                     &label,
                     None,
-                    "Soulbeet не ответил вовремя — проверьте код и попробуйте снова",
+                    "Soulbeet не ответил вовремя — проверьте пароль и попробуйте снова",
                 ),
             }
         }
@@ -1181,9 +1196,9 @@ mod tests {
 
     async fn bind_server() -> MockServer {
         MockServer::start(|req| match req.path.as_str() {
-            "/api/auth/pairing/redeem" => (
+            "/api/auth/login" => (
                 200,
-                vec![],
+                vec![("Set-Cookie".into(), "auth_token=jwt-body; Path=/; HttpOnly".into())],
                 r#"{"auth_token":"jwt-body","auth_kind":"bearer","user_id":"u-alice","username":"alice","role":"user"}"#.into(),
             ),
             "/api/auth/refresh" => (
@@ -1199,7 +1214,7 @@ mod tests {
         .await
     }
 
-    async fn move_bind_to_code_step(rt: &Runtime, srv: &MockServer) -> Value {
+    async fn move_bind_to_password_step(rt: &Runtime, srv: &MockServer) -> Value {
         let r1 = call_action(rt, "bind-user", "", "").await;
         assert_eq!(r1["prompt"]["step"], "user");
         assert_eq!(r1["prompt"]["type"], "select");
@@ -1209,37 +1224,41 @@ mod tests {
         assert!(!vals.contains(&"vp-bob"), "disabled-пользователь не предлагается");
         assert!(opts.iter().any(|o| o["label"] == "Алиса"));
         let r2 = call_action(rt, "bind-user", "user", "vp-alice").await;
-        assert_eq!(r2["prompt"]["step"], "code");
-        assert_eq!(r2["prompt"]["type"], "password");
-        assert!(r2["prompt"].get("options").is_none());
+        assert_eq!(r2["prompt"]["step"], "login");
+        assert_eq!(r2["prompt"]["type"], "text");
         assert!(r2["prompt"]["label"].as_str().unwrap().contains("Алиса"));
-        assert!(srv.requests().is_empty(), "до кода сеть не нужна");
-        r2
+        let r3 = call_action(rt, "bind-user", "login", "alice").await;
+        assert_eq!(r3["prompt"]["step"], "password");
+        assert_eq!(r3["prompt"]["type"], "password");
+        assert!(r3["prompt"].get("options").is_none());
+        assert!(r3["prompt"]["label"].as_str().unwrap().contains("Алиса"));
+        assert!(srv.requests().is_empty(), "до пароля сеть не нужна");
+        r3
     }
 
     #[tokio::test]
-    async fn bind_user_wizard_redeems_persists_bound_token_and_hides_secrets() {
+    async fn bind_user_wizard_logs_in_persists_bound_token_and_hides_secrets() {
         let srv = bind_server().await;
         let rt = make_rt(&srv.url, json!({}));
         write_voiceprints(&rt.dir, serde_json::from_str(VOICEPRINTS).unwrap());
 
-        let _ = move_bind_to_code_step(&rt, &srv).await;
-        let done = call_action(&rt, "bind-user", "code", "SECRET-CODE-1").await;
+        let _ = move_bind_to_password_step(&rt, &srv).await;
+        let done = call_action(&rt, "bind-user", "password", "SECRET-PW-1").await;
         assert!(done.get("prompt").is_none(), "успех без prompt: {done}");
         let m = done["message"].as_str().unwrap();
         assert!(m.contains("Алиса"), "{m}");
         assert!(m.contains("alice"), "{m}");
         assert!(m.contains("привязан"), "{m}");
-        for secret in ["SECRET-CODE-1", "jwt-body", "jwt-alice-new", "ren-secret-1", "tok-default"] {
+        for secret in ["SECRET-PW-1", "jwt-body", "jwt-alice-new", "ren-secret-1", "tok-default"] {
             assert!(!m.contains(secret), "секрет {secret} в сообщении: {m}");
         }
 
         let reqs = srv.requests();
-        let redeem = reqs.iter().find(|r| r.path == "/api/auth/pairing/redeem").expect("redeem");
-        assert!(redeem.headers.get("authorization").is_none(), "redeem без Bearer");
-        let rbody: Value = serde_json::from_str(&redeem.body).unwrap();
-        assert_eq!(rbody["token"], "SECRET-CODE-1");
-        assert!(rbody["device_name"].as_str().unwrap().contains("Алиса"));
+        let login = reqs.iter().find(|r| r.path == "/api/auth/login").expect("login");
+        assert!(login.headers.get("authorization").is_none(), "login без Bearer");
+        let rbody: Value = serde_json::from_str(&login.body).unwrap();
+        assert_eq!(rbody["username"], "alice");
+        assert_eq!(rbody["password"], "SECRET-PW-1");
         let refresh = reqs.iter().find(|r| r.path == "/api/auth/refresh").expect("enroll");
         assert_eq!(refresh.headers.get("authorization").map(String::as_str), Some("Bearer jwt-body"));
         assert_eq!(refresh.headers.get("x-soulbeet-session").map(String::as_str), Some("renewable"));
@@ -1256,42 +1275,49 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn bind_user_redeem_error_does_not_leak_code() {
+    async fn bind_user_login_error_does_not_leak_password() {
         let srv = MockServer::start(|_| {
             (
-                409,
+                400,
                 vec![],
-                r#"{"ServerError":{"code":"invalid","message":"код SECRET-999 недействителен","details":null}}"#.into(),
+                r#"{"ServerError":{"code":400,"message":"неверный пароль SECRET-999","details":null}}"#.into(),
             )
         })
         .await;
         let rt = make_rt(&srv.url, json!({}));
         write_voiceprints(&rt.dir, serde_json::from_str(VOICEPRINTS).unwrap());
-        let _ = move_bind_to_code_step(&rt, &srv).await;
-        let reply = call_action(&rt, "bind-user", "code", "SECRET-999").await;
-        assert_eq!(reply["prompt"]["step"], "code", "можно повторить код: {reply}");
+        let _ = move_bind_to_password_step(&rt, &srv).await;
+        let reply = call_action(&rt, "bind-user", "password", "SECRET-999").await;
+        assert_eq!(reply["prompt"]["step"], "password", "можно повторить пароль: {reply}");
         let m = reply["message"].as_str().unwrap();
         assert!(m.contains("Не удалось привязать"), "{m}");
-        assert!(!m.contains("SECRET-999"), "код утёк в сообщение: {m}");
+        assert!(!m.contains("SECRET-999"), "пароль утёк в сообщение: {m}");
         assert!(rt.tokens.lock().unwrap().bound.is_empty());
         assert!(load_json::<Tokens>(&rt.dir.join("tokens.json")).is_none());
     }
 
     #[tokio::test]
-    async fn bind_user_401_and_empty_code_are_safe() {
+    async fn bind_user_401_and_empty_password_are_safe() {
         let srv = MockServer::start(|_| (401, vec![], "Session ended: sign in again".into())).await;
         let rt = make_rt(&srv.url, json!({}));
         write_voiceprints(&rt.dir, serde_json::from_str(VOICEPRINTS).unwrap());
-        let _ = move_bind_to_code_step(&rt, &srv).await;
-        let empty = call_action(&rt, "bind-user", "code", "   ").await;
-        assert_eq!(empty["prompt"]["step"], "code");
+        let r1 = call_action(&rt, "bind-user", "", "").await;
+        assert_eq!(r1["prompt"]["step"], "user");
+        let empty_login = call_action(&rt, "bind-user", "user", "vp-alice").await;
+        assert_eq!(empty_login["prompt"]["step"], "login");
+        let empty_login2 = call_action(&rt, "bind-user", "login", "   ").await;
+        assert_eq!(empty_login2["prompt"]["step"], "login");
+        assert!(empty_login2["message"].as_str().unwrap().contains("не указан"));
+        let _ = call_action(&rt, "bind-user", "login", "alice").await;
+        let empty = call_action(&rt, "bind-user", "password", "   ").await;
+        assert_eq!(empty["prompt"]["step"], "password");
         assert!(empty["message"].as_str().unwrap().contains("не указан"));
-        assert!(srv.requests().is_empty(), "пустой код не отправляется");
-        let reply = call_action(&rt, "bind-user", "code", "BAD-1").await;
-        assert_eq!(reply["prompt"]["step"], "code");
+        assert!(srv.requests().is_empty(), "пустой пароль не отправляется");
+        let reply = call_action(&rt, "bind-user", "password", "BAD-PW").await;
+        assert_eq!(reply["prompt"]["step"], "password");
         let m = reply["message"].as_str().unwrap();
-        assert!(m.contains("просроченный код"), "{m}");
-        assert!(!m.contains("BAD-1"));
+        assert!(m.contains("неверный логин или пароль"), "{m}");
+        assert!(!m.contains("BAD-PW"));
     }
 
     #[tokio::test]

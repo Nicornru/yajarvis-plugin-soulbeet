@@ -22,7 +22,6 @@ mod panel;
 struct Settings {
     url_lan: String,
     url_public: String,
-    pairing_code: Option<String>,
     username: Option<String>,
     password: Option<String>,
     on_missing: String,
@@ -36,7 +35,6 @@ impl Default for Settings {
         Self {
             url_lan: String::new(),
             url_public: String::new(),
-            pairing_code: None,
             username: None,
             password: None,
             on_missing: "ask".into(),

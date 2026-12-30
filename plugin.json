@@ -51,12 +51,6 @@
       "hint": "HTTPS-адрес, например https://soulbeet.example.com. Нужен, когда колонка не в домашней сети."
     },
     {
-      "key": "pairing_code",
-      "label": "Код привязки Soulbeet",
-      "type": "password",
-      "hint": "Одноразовый код из веб-клиента Soulbeet. Если указан, вход выполняется по коду без пароля."
-    },
-    {
       "key": "username",
       "label": "Логин Soulbeet",
       "type": "text",
