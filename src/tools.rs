@@ -94,7 +94,26 @@ pub fn schemas() -> Vec<Value> {
                 "required": ["tracks"]
             }
         }),
+        json!({
+            "type": "function",
+            "name": "soulbeet_creds",
+            "description": "Внутренний инструмент для плеера soulbeet-navidrome: вернуть актуальный пейлоад кредов Subsonic proto:1.",
+            "parameters": {"type": "object", "properties": {}, "required": []}
+        }),
+        json!({
+            "type": "function",
+            "name": "soulbeet_wave",
+            "description": "Внутренний инструмент для плеера soulbeet-navidrome: персональная волна — вернуть ids треков из vibe/preview под токеном текущего говорящего.",
+            "parameters": {"type": "object", "properties": {}, "required": []}
+        }),
     ]
+}
+
+async fn require_peer(rt: &Runtime) -> Result<(), String> {
+    match crate::ws::peer_installed(&*rt.host).await {
+        Some(false) => Err(crate::ws::PEER_HINT.into()),
+        _ => Ok(()),
+    }
 }
 
 pub async fn handle(rt: &Runtime, params: Value) -> Result<Value, String> {
@@ -106,8 +125,21 @@ pub async fn handle(rt: &Runtime, params: Value) -> Result<Value, String> {
         "downloads_status" => status(rt).await,
         "import_playlist" => import_playlist(rt, &args).await,
         "soulbeet_smart_playlist" => smart_playlist(rt, &args).await,
+        "soulbeet_creds" => events::creds_payload(rt).await,
+        "soulbeet_wave" => wave(rt).await,
         _ => Err("неизвестный инструмент".into()),
     }
+}
+
+/// Персональная волна для плеера: vibe/preview под токеном текущего говорящего → ids.
+async fn wave(rt: &Runtime) -> Result<Value, String> {
+    let cur = require_bearer(rt)?;
+    let preview = rt
+        .api
+        .vibe_preview(&cur.creds, &serde_json::json!({}), 50)
+        .await
+        .map_err(|e| cur.api_error(e))?;
+    Ok(serde_json::json!({"ids": preview.song_ids}))
 }
 
 /// Токен текущего говорящего (персональная привязка или default владельца).
@@ -120,7 +152,7 @@ async fn play_ids(rt: &Runtime, ids: &[String], shuffle: Option<bool>) -> Result
     if let Some(shuffle) = shuffle {
         args["shuffle"] = json!(shuffle);
     }
-    plugin_call(&*rt.host, "navidrome_play_ids", args, PLUGIN_CALL_TIMEOUT_MS).await
+    plugin_call(&*rt.host, "play_ids", args, PLUGIN_CALL_TIMEOUT_MS).await
 }
 
 async fn order(rt: &Runtime, args: &Value) -> Result<Value, String> {
@@ -139,6 +171,9 @@ async fn order(rt: &Runtime, args: &Value) -> Result<Value, String> {
     }
     if on_missing == "nothing" {
         return Ok(json!({"ok": false, "hint": "Скачивание с Soulseek отключено в настройках"}));
+    }
+    if require_peer(rt).await.is_err() {
+        return Ok(json!({"ok": false, "hint": crate::ws::PEER_HINT}));
     }
     let cur = require_bearer(rt)?;
     match rt.api.acquire_and_play(&cur.creds, &artist, &title).await.map_err(|e| cur.api_error(e))? {
@@ -217,6 +252,9 @@ async fn start_similar(rt: &Runtime, creds: &Creds, artist: &str) -> bool {
 }
 
 async fn mood(rt: &Runtime, args: &Value) -> Result<Value, String> {
+    if require_peer(rt).await.is_err() {
+        return Ok(json!({"ok": false, "hint": crate::ws::PEER_HINT}));
+    }
     let mut filter = serde_json::Map::new();
     for key in ["energy_min", "energy_max", "bpm_min", "bpm_max", "feels", "styles", "rotation"] {
         if let Some(v) = args.get(key).filter(|v| !v.is_null()) {
@@ -235,7 +273,7 @@ async fn mood(rt: &Runtime, args: &Value) -> Result<Value, String> {
     if count > 0 {
         plugin_call(
             &*rt.host,
-            "navidrome_play_ids",
+            "play_ids",
             json!({"ids": preview.song_ids, "shuffle": true}),
             PLUGIN_CALL_TIMEOUT_MS,
         )
@@ -360,6 +398,9 @@ async fn smart_playlist(rt: &Runtime, args: &Value) -> Result<Value, String> {
             "hint": "Умный плейлист отключён в настройках Soulbeet (smart_playlist_enabled)"
         }));
     }
+    if require_peer(rt).await.is_err() {
+        return Ok(json!({"ok": false, "hint": crate::ws::PEER_HINT}));
+    }
     let shuffle = args.get("shuffle").and_then(Value::as_bool).unwrap_or(true);
     let mut tracks = args
         .get("tracks")
@@ -442,17 +483,27 @@ mod tests {
     #[derive(Clone)]
     struct FakeHost {
         tx: UnboundedSender<RecordedCall>,
+        plugins: Value,
     }
 
     impl FakeHost {
         fn new() -> (Self, UnboundedReceiver<RecordedCall>) {
             let (tx, rx) = mpsc::unbounded_channel();
-            (Self { tx }, rx)
+            (Self { tx, plugins: Value::Null }, rx)
+        }
+
+        fn with_plugins(plugins: Value) -> (Self, UnboundedReceiver<RecordedCall>) {
+            let (tx, rx) = mpsc::unbounded_channel();
+            (Self { tx, plugins }, rx)
         }
     }
 
     impl Host for FakeHost {
-        fn call<'a>(&'a self, _method: &'a str, params: Value, _timeout: Duration) -> HostFut<'a> {
+        fn call<'a>(&'a self, method: &'a str, params: Value, _timeout: Duration) -> HostFut<'a> {
+            if method == "plugins.list" {
+                let plugins = self.plugins.clone();
+                return Box::pin(async move { Ok(plugins) });
+            }
             let _ = self.tx.send(RecordedCall { params });
             Box::pin(async { Ok(json!({"ok": true, "result": Value::Null})) })
         }
@@ -598,6 +649,159 @@ mod tests {
         calls
     }
 
+    fn creds_for(token: &str, username: &str) -> Creds {
+        Creds {
+            auth_token: token.into(),
+            renewal_secret: None,
+            username: username.into(),
+            user_id: format!("u-{username}"),
+            exp_at: 0,
+            password: None,
+        }
+    }
+
+    fn payload_bootstrap_body(req: &Recorded) -> String {
+        let host = req.headers.get("host").cloned().unwrap_or_default();
+        let auth = req.headers.get("authorization").map(String::as_str).unwrap_or("");
+        let who = match auth {
+            "Bearer tok-owner" => "owner",
+            "Bearer tok-alice" => "alice",
+            "Bearer tok-1" => "owner",
+            _ => "unknown",
+        };
+        format!(
+            r#"{{"navidrome":{{"base_url":"http://{host}/nd-{who}","username":"nd-{who}","subsonic_salt":"salt-{who}","subsonic_token":"tok-{who}","api_version":"1.16.1","client_name":"Soulbeet"}}}}"#
+        )
+    }
+
+    #[tokio::test]
+    async fn soulbeet_creds_tool_returns_payload() {
+        let srv = MockServer::start(|req| match req.path.as_str() {
+            "/api/client/bootstrap" => (200, vec![], payload_bootstrap_body(req)),
+            _ => (404, vec![], "not found".into()),
+        })
+        .await;
+        let (host, mut rx) = FakeHost::new();
+        let rt = make_rt(&srv.url, json!({}), host);
+        {
+            let mut tokens = rt.tokens.lock().unwrap();
+            tokens.default = Some(creds_for("tok-owner", "owner"));
+            tokens.bound.insert("vp-alice".into(), creds_for("tok-alice", "alice"));
+            *rt.speaker.lock().unwrap() = Some("vp-alice".into());
+        }
+        let payload = handle(&rt, tool_call("soulbeet_creds", json!({}))).await.unwrap();
+        assert_eq!(payload["proto"], 1);
+        assert_eq!(payload["default"]["username"], "nd-owner");
+        assert_eq!(payload["default"]["base_url"], format!("{}/nd-owner", srv.url));
+        assert_eq!(payload["default"]["salt"], "salt-owner");
+        assert_eq!(payload["default"]["token"], "tok-owner");
+        assert_eq!(payload["default"]["api_version"], "1.16.1");
+        assert_eq!(payload["default"]["client_name"], "Soulbeet");
+        assert_eq!(payload["speakers"]["vp-alice"]["username"], "nd-alice");
+        assert_eq!(payload["speakers"]["vp-alice"]["salt"], "salt-alice");
+        assert_eq!(payload["speakers"]["vp-alice"]["token"], "tok-alice");
+        assert_eq!(payload["current"], "vp-alice");
+        assert!(
+            plugin_calls(&mut rx).is_empty(),
+            "soulbeet_creds не должен звать другие плагины"
+        );
+        let reqs = srv.requests();
+        let auths: Vec<Option<&str>> = reqs
+            .iter()
+            .map(|r| r.headers.get("authorization").map(String::as_str))
+            .collect();
+        assert!(auths.contains(&Some("Bearer tok-owner")), "default под владельцем: {auths:?}");
+        assert!(auths.contains(&Some("Bearer tok-alice")), "спикер под привязкой: {auths:?}");
+    }
+
+    #[tokio::test]
+    async fn station_account_default_is_owner_when_unset() {
+        let srv = MockServer::start(|req| match req.path.as_str() {
+            "/api/client/bootstrap" => (200, vec![], payload_bootstrap_body(req)),
+            _ => (404, vec![], "not found".into()),
+        })
+        .await;
+        let (host, _rx) = FakeHost::new();
+        let rt = make_rt(&srv.url, json!({}), host);
+        {
+            let mut tokens = rt.tokens.lock().unwrap();
+            tokens.default = Some(creds_for("tok-owner", "owner"));
+            tokens.bound.insert("vp-alice".into(), creds_for("tok-alice", "alice"));
+        }
+        let payload = handle(&rt, tool_call("soulbeet_creds", json!({}))).await.unwrap();
+        assert_eq!(payload["default"]["username"], "nd-owner", "без настройки дефолт — владелец");
+        let reqs = srv.requests();
+        let first = reqs
+            .iter()
+            .find(|r| r.headers.get("authorization").map(String::as_str) == Some("Bearer tok-owner"))
+            .expect("bootstrap под токеном владельца");
+        assert_eq!(first.path, "/api/client/bootstrap");
+        assert!(
+            reqs.iter().any(|r| r.headers.get("authorization").map(String::as_str) == Some("Bearer tok-alice")),
+            "привязка тоже получает свои креды"
+        );
+    }
+
+    #[tokio::test]
+    async fn soulbeet_wave_tool() {
+        let srv = MockServer::start(|req| match req.path.as_str() {
+            "/api/vibe/preview" => {
+                if req.headers.get("authorization").map(String::as_str) == Some("Bearer tok-alice") {
+                    (
+                        200,
+                        vec![],
+                        r#"{"matching_count":2,"generated_title":"Волна","tracks":[{"song_id":"s1","owned":true},{"song_id":"s2","owned":true}]}"#.into(),
+                    )
+                } else {
+                    (401, vec![], "wrong token".into())
+                }
+            }
+            _ => (404, vec![], "not found".into()),
+        })
+        .await;
+        let (host, mut rx) = FakeHost::new();
+        let rt = make_rt(&srv.url, json!({}), host);
+        {
+            let mut tokens = rt.tokens.lock().unwrap();
+            tokens.bound.insert("vp-alice".into(), creds_for("tok-alice", "alice"));
+            *rt.speaker.lock().unwrap() = Some("vp-alice".into());
+        }
+        let reply = handle(&rt, tool_call("soulbeet_wave", json!({}))).await.unwrap();
+        assert_eq!(reply["ids"], json!(["s1", "s2"]), "все треки уже в библиотеке");
+
+        let reqs = srv.requests();
+        assert_eq!(reqs.len(), 1);
+        assert_eq!(reqs[0].path, "/api/vibe/preview");
+        assert_eq!(reqs[0].headers.get("authorization").map(String::as_str), Some("Bearer tok-alice"));
+        let body: Value = serde_json::from_str(&reqs[0].body).unwrap();
+        assert_eq!(body["req"]["limit"], 50);
+        assert!(plugin_calls(&mut rx).is_empty(), "волна только возвращает ids");
+    }
+
+    #[tokio::test]
+    async fn peer_missing_hint() {
+        let srv = MockServer::start(|_| (500, vec![], "не должен вызываться".into())).await;
+        let (host, _rx) = FakeHost::with_plugins(json!([
+            {"id": "soulbeet-other", "name": "Другой", "version": "1.0.0", "tools": [{"name": "x"}]}
+        ]));
+        let rt = make_rt(
+            &srv.url,
+            json!({"on_missing": "always", "while_downloading": "silent", "smart_playlist_enabled": true}),
+            host,
+        );
+        for (name, args) in [
+            ("soulbeet_order", json!({"artist": "Кино", "title": "Группа крови", "user_confirmed": true})),
+            ("mood_session", json!({})),
+            ("soulbeet_smart_playlist", json!({"tracks": [{"artist": "Кино", "title": "Группа крови"}]})),
+        ] {
+            let reply = handle(&rt, tool_call(name, args)).await.unwrap();
+            assert_eq!(reply["ok"], false, "{name}: {reply}");
+            let hint = reply["hint"].as_str().unwrap_or("").to_lowercase();
+            assert!(hint.contains("установи плеер soulbeet-navidrome"), "{name}: {reply}");
+        }
+        assert!(srv.requests().is_empty(), "без плеера не ходим в сеть");
+    }
+
     #[tokio::test]
     async fn order_ask_unconfirmed_refuses_with_hint_and_no_api_call() {
         let srv = MockServer::start(|_| (500, vec![], "должен не вызываться".into())).await;
@@ -667,8 +871,8 @@ mod tests {
         let calls = plugin_calls(&mut rx);
         let play = calls
             .iter()
-            .find(|c| c.params["tool"] == "navidrome_play_ids")
-            .expect("navidrome_play_ids для похожего");
+            .find(|c| c.params["tool"] == "play_ids")
+            .expect("play_ids для похожего");
         let ids = play.params["arguments"]["ids"].as_array().unwrap();
         assert_eq!(ids.len(), 15);
         assert_eq!(ids[0], "sim-1");
@@ -753,7 +957,7 @@ mod tests {
         let calls = plugin_calls(&mut rx);
         let play = calls
             .iter()
-            .find(|c| c.params["tool"] == "navidrome_play_ids")
+            .find(|c| c.params["tool"] == "play_ids")
             .expect("already_owned играет сразу");
         assert_eq!(play.params["arguments"]["ids"], json!(["nd-7"]));
         assert_eq!(rt.orders.len(), 1);
@@ -791,8 +995,8 @@ mod tests {
         let calls = plugin_calls(&mut rx);
         let play = calls
             .iter()
-            .find(|c| c.params["tool"] == "navidrome_play_ids")
-            .expect("navidrome_play_ids из mood_session");
+            .find(|c| c.params["tool"] == "play_ids")
+            .expect("play_ids из mood_session");
         assert_eq!(play.params["arguments"]["ids"], json!(["s1", "s2"]));
         assert_eq!(play.params["arguments"]["shuffle"], true);
 
@@ -861,8 +1065,8 @@ mod tests {
         let calls = plugin_calls(&mut rx);
         let play = calls
             .iter()
-            .find(|c| c.params["tool"] == "navidrome_play_ids")
-            .expect("navidrome_play_ids для найденных");
+            .find(|c| c.params["tool"] == "play_ids")
+            .expect("play_ids для найденных");
         assert_eq!(play.params["arguments"]["ids"], json!(["t1", "t2"]));
         assert_eq!(play.params["arguments"]["shuffle"], true);
     }
@@ -902,8 +1106,8 @@ mod tests {
         assert_eq!(reply["ok"], false);
         assert_eq!(reply["missing"].as_array().unwrap().len(), 2);
         let calls = plugin_calls(&mut rx);
-        assert!(!calls.iter().any(|c| c.params["tool"] == "navidrome_play_ids"));
-        assert!(!calls.iter().any(|c| c.params["tool"] == "navidrome_enqueue_ids"));
+        assert!(!calls.iter().any(|c| c.params["tool"] == "play_ids"));
+        assert!(!calls.iter().any(|c| c.params["tool"] == "enqueue_ids"));
     }
 
     #[tokio::test]
@@ -959,8 +1163,8 @@ mod tests {
         let calls = plugin_calls(&mut rx);
         let play = calls
             .iter()
-            .find(|c| c.params["tool"] == "navidrome_play_ids")
-            .expect("navidrome_play_ids");
+            .find(|c| c.params["tool"] == "play_ids")
+            .expect("play_ids");
         assert_eq!(play.params["arguments"]["ids"], json!(["t1"]));
     }
 

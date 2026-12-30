@@ -22,6 +22,7 @@ mod panel;
 struct Settings {
     url_lan: String,
     url_public: String,
+    station_account: Option<String>,
     username: Option<String>,
     password: Option<String>,
     on_missing: String,
@@ -35,6 +36,7 @@ impl Default for Settings {
         Self {
             url_lan: String::new(),
             url_public: String::new(),
+            station_account: None,
             username: None,
             password: None,
             on_missing: "ask".into(),
@@ -50,6 +52,10 @@ impl Settings {
         let mut cfg = serde_json::from_value::<Settings>(Value::Object(s.clone())).unwrap_or_default();
         cfg.url_lan = cfg.url_lan.trim().to_string();
         cfg.url_public = cfg.url_public.trim().to_string();
+        cfg.station_account = cfg
+            .station_account
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
         if !matches!(cfg.on_missing.as_str(), "ask" | "always" | "nothing") {
             cfg.on_missing = "ask".into();
         }
@@ -114,6 +120,7 @@ impl Plugin for SoulbeetPlugin {
             cfg.smart_playlist_enabled
         );
         *self.rt.cfg.write().unwrap() = cfg;
+        events::spawn_push_creds(&self.rt);
     }
 
     fn request(&self, method: &str, params: Value) -> Response<'_> {
@@ -124,6 +131,7 @@ impl Plugin for SoulbeetPlugin {
                 "tool" => tools::handle(&rt, params).await,
                 "event" => events::handle(&rt, params),
                 "panel.action" => panel::action(&rt, params).await,
+                "panel.page.render" => panel::page_render(&rt, params),
                 "panel.widget.render" => panel::widget_render(&rt, params).await,
                 "panel.widget.action" => panel::widget_action(&rt, params),
                 _ => Err("неизвестный метод".into()),
@@ -143,7 +151,7 @@ fn spawn_workers(rt: Arc<Runtime>, host: HostLink) {
         rt.tokens.clone(),
         rt.dir.join("tokens.json"),
     );
-    events::spawn_refresher(rt.api.clone(), rt.tokens.clone(), rt.dir.join("tokens.json"));
+    events::spawn_refresher(rt.clone());
 }
 
 #[tokio::main(flavor = "current_thread")]
@@ -168,6 +176,7 @@ async fn main() -> std::io::Result<()> {
         drop(tokens);
         drop(cfg);
         spawn_workers(rt.clone(), host);
+        events::spawn_push_creds(&rt);
         Ok(Box::new(SoulbeetPlugin { rt }))
     })
     .await
@@ -216,6 +225,21 @@ mod tests {
         let cur = events::current_token(&rt).unwrap();
         assert!(cur.speaker_id.is_none());
         assert_eq!(cur.creds.username, "owner");
+    }
+
+    #[test]
+    fn settings_parse_station_account_and_ignore_pairing_code() {
+        let cfg = Settings::from_map(&Map::from_iter([
+            ("station_account".to_string(), Value::String("  vp-alice  ".into())),
+            ("pairing_code".to_string(), Value::String("OLD".into())),
+        ]));
+        assert_eq!(cfg.station_account.as_deref(), Some("vp-alice"));
+        let empty = Settings::from_map(&Map::from_iter([(
+            "station_account".to_string(),
+            Value::String("   ".into()),
+        )]));
+        assert!(empty.station_account.is_none());
+        assert_eq!(Settings::default().station_account, None);
     }
 
     #[tokio::test]

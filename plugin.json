@@ -11,6 +11,7 @@
   "category": "media",
   "icon": "icon.svg",
   "min_core": "0.11.9",
+  "live_page": true,
   "provides": ["tools", "events"],
   "permissions": ["tools", "events", "plugins", "say"],
   "actions": [
@@ -61,6 +62,12 @@
       "label": "Пароль Soulbeet",
       "type": "password",
       "hint": "Пароль аккаунта владельца. Используется для входа и продления токена."
+    },
+    {
+      "key": "station_account",
+      "label": "Аккаунт станции",
+      "type": "select",
+      "hint": "Какой аккаунт Soulbeet использовать по умолчанию для колонки. Пусто — аккаунт владельца."
     },
     {
       "key": "on_missing",

@@ -1,11 +1,15 @@
 //! События диалога (`dialog.speaker`) → аккаунт текущего говорящего и фоновое продление токенов.
 //! Обработчик события только обновляет состояние (без сети): ядро ждёт ответ ≤2с.
-use crate::api::{ApiError, SoulbeetClient};
+use crate::api::{ApiError, SoulbeetClient, SubsonicCreds};
 use crate::state::{save_json_atomic, Creds, Tokens};
+use crate::ws::{Host, PLAYER_ID};
 use crate::{Runtime, Value};
-use std::path::{Path, PathBuf};
+use serde_json::json;
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+const PUSH_TIMEOUT_MS: u64 = 8_000;
 
 /// Токен продлевается, если до `exp` осталось не больше 7 дней.
 const REFRESH_WINDOW_SECS: i64 = 7 * 24 * 60 * 60;
@@ -54,11 +58,113 @@ pub fn handle(rt: &Runtime, params: Value) -> Result<Value, String> {
                 log!("dialog.speaker: говорящий {}", new_id.as_deref().unwrap_or("не опознан"));
                 *cur = new_id;
             }
+            drop(cur);
+            spawn_push_creds(rt);
         }
-        "dialog.ended" => *rt.speaker.lock().unwrap() = None,
+        "dialog.ended" => {
+            *rt.speaker.lock().unwrap() = None;
+            spawn_push_creds(rt);
+        }
         _ => {}
     }
     Ok(Value::Null)
+}
+
+fn subsonic_json(c: &SubsonicCreds) -> Value {
+    let api_version = if c.api_version.trim().is_empty() { "1.16.1" } else { c.api_version.as_str() };
+    let client_name = if c.client_name.trim().is_empty() { "YaJarvis" } else { c.client_name.as_str() };
+    json!({
+        "base_url": c.base_url,
+        "username": c.username,
+        "salt": c.subsonic_salt,
+        "token": c.subsonic_token,
+        "api_version": api_version,
+        "client_name": client_name,
+    })
+}
+
+/// Пейлоад кредов proto:1: default под аккаунтом станции (или владельцем),
+/// speakers — bootstrap каждой привязки (ошибка → null), current — говорящий.
+async fn build_creds_payload(
+    api: &SoulbeetClient,
+    tokens: &Mutex<Tokens>,
+    station_account: Option<&str>,
+    current: Option<String>,
+) -> Result<Value, String> {
+    let station = station_account.map(str::trim).filter(|s| !s.is_empty());
+    let (default_creds, speakers) = {
+        let t = tokens.lock().unwrap();
+        let def = station
+            .and_then(|id| t.bound.get(id).cloned())
+            .or_else(|| t.default.clone());
+        let mut sp: Vec<(String, Creds)> = t.bound.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+        sp.sort_by(|a, b| a.0.cmp(&b.0));
+        (def, sp)
+    };
+    let default_creds = default_creds.ok_or_else(|| "Soulbeet не привязан: нет токена".to_string())?;
+    let default_sub = api.bootstrap(&default_creds).await.map_err(|e| e.to_string())?;
+    let mut speakers_map = serde_json::Map::new();
+    for (id, creds) in speakers {
+        match api.bootstrap(&creds).await {
+            Ok(sub) => {
+                speakers_map.insert(id, subsonic_json(&sub));
+            }
+            Err(e) => {
+                let short: String = id.chars().take(40).collect();
+                log!("push: bootstrap привязки {short} не удался: {e}");
+                speakers_map.insert(id, Value::Null);
+            }
+        }
+    }
+    Ok(json!({
+        "proto": 1,
+        "default": subsonic_json(&default_sub),
+        "speakers": Value::Object(speakers_map),
+        "current": current,
+    }))
+}
+
+/// Актуальный пейлоад для pull-запроса плеера `soulbeet_creds`.
+pub async fn creds_payload(rt: &Runtime) -> Result<Value, String> {
+    let current = rt.speaker.lock().unwrap().clone();
+    let station = rt.cfg.read().unwrap().station_account.clone();
+    build_creds_payload(&rt.api, &rt.tokens, station.as_deref(), current).await
+}
+
+async fn push_creds_parts(
+    api: &SoulbeetClient,
+    host: &dyn Host,
+    tokens: &Mutex<Tokens>,
+    station_account: Option<&str>,
+    current: Option<String>,
+) -> Result<(), String> {
+    let payload = build_creds_payload(api, tokens, station_account, current).await?;
+    let reply = host
+        .call_plugin(PLAYER_ID, "creds_update", payload, PUSH_TIMEOUT_MS)
+        .await?;
+    match reply.get("ok").and_then(Value::as_bool) {
+        Some(true) => Ok(()),
+        Some(false) => Err(reply
+            .get("error")
+            .and_then(Value::as_str)
+            .unwrap_or("плеер отклонил креды")
+            .to_string()),
+        None => Err("плеер вернул неожиданный ответ".into()),
+    }
+}
+
+/// Пуш кредов в фоне: init, смена настроек, продление токенов, dialog.speaker.
+pub fn spawn_push_creds(rt: &Runtime) {
+    let api = rt.api.clone();
+    let host = rt.host.clone();
+    let tokens = rt.tokens.clone();
+    let station = rt.cfg.read().unwrap().station_account.clone();
+    let current = rt.speaker.lock().unwrap().clone();
+    tokio::spawn(async move {
+        if let Err(e) = push_creds_parts(&api, &*host, &tokens, station.as_deref(), current).await {
+            log!("пуш кредов в {PLAYER_ID} не удался: {e}");
+        }
+    });
 }
 
 /// Токен текущего говорящего: последний уверенный speaker.id из `Tokens.bound`,
@@ -144,14 +250,18 @@ pub async fn refresh_due(api: &SoulbeetClient, tokens: &Mutex<Tokens>, path: &Pa
 }
 
 /// Фоновый воркер: проверка и продление токенов при старте и раз в сутки.
-pub fn spawn_refresher(api: Arc<SoulbeetClient>, tokens: Arc<Mutex<Tokens>>, path: PathBuf) {
+pub fn spawn_refresher(rt: Arc<Runtime>) {
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(REFRESH_PERIOD);
         loop {
             tick.tick().await;
-            let (ok, failed) = refresh_due(&api, &tokens, &path, now_unix()).await;
+            let path = rt.dir.join("tokens.json");
+            let (ok, failed) = refresh_due(&rt.api, &rt.tokens, &path, now_unix()).await;
             if ok > 0 || failed > 0 {
                 log!("refresh токенов: продлено {ok}, ошибок {failed}");
+            }
+            if ok > 0 {
+                spawn_push_creds(&rt);
             }
         }
     });
@@ -172,12 +282,25 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
+    use tokio::sync::mpsc;
 
     struct NoopHost;
 
     impl Host for NoopHost {
         fn call<'a>(&'a self, _method: &'a str, _params: Value, _timeout: Duration) -> HostFut<'a> {
             Box::pin(async { Ok(Value::Null) })
+        }
+    }
+
+    #[derive(Clone)]
+    struct RecordingHost {
+        tx: mpsc::UnboundedSender<(String, Value)>,
+    }
+
+    impl Host for RecordingHost {
+        fn call<'a>(&'a self, method: &'a str, params: Value, _timeout: Duration) -> HostFut<'a> {
+            let _ = self.tx.send((method.to_string(), params));
+            Box::pin(async { Ok(json!({"ok": true, "result": {"ok": true}})) })
         }
     }
 
@@ -346,10 +469,11 @@ mod tests {
         let reply = tools::handle(&rt, tool_call("mood_session", json!({}))).await.unwrap();
         assert_eq!(reply["ok"], true);
         let reqs = srv.requests();
-        assert_eq!(reqs.len(), 1);
-        assert_eq!(reqs[0].path, "/api/vibe/preview");
+        let previews: Vec<_> = reqs.iter().filter(|r| r.path == "/api/vibe/preview").collect();
+        assert_eq!(previews.len(), 1);
+        assert_eq!(previews[0].path, "/api/vibe/preview");
         assert_eq!(
-            reqs[0].headers.get("authorization").map(String::as_str),
+            previews[0].headers.get("authorization").map(String::as_str),
             Some("Bearer tok-alice")
         );
     }
@@ -382,8 +506,9 @@ mod tests {
         }
 
         let reqs = srv.requests();
-        assert_eq!(reqs.len(), 5);
-        for r in &reqs {
+        let previews: Vec<_> = reqs.iter().filter(|r| r.path == "/api/vibe/preview").collect();
+        assert_eq!(previews.len(), 5);
+        for r in &previews {
             assert_eq!(
                 r.headers.get("authorization").map(String::as_str),
                 Some("Bearer tok-default"),
@@ -404,11 +529,91 @@ mod tests {
         assert!(!err.contains("tok-alice"), "токен утёк: {err}");
 
         let reqs = srv.requests();
-        assert_eq!(reqs.len(), 1, "отката на default-токен быть не должно");
+        let previews: Vec<_> = reqs.iter().filter(|r| r.path == "/api/vibe/preview").collect();
+        assert_eq!(previews.len(), 1, "отката на default-токен быть не должно");
         assert_eq!(
-            reqs[0].headers.get("authorization").map(String::as_str),
+            previews[0].headers.get("authorization").map(String::as_str),
             Some("Bearer tok-alice")
         );
+    }
+
+    #[tokio::test]
+    async fn pushes_creds_on_speaker_event() {
+        let srv = MockServer::start(|req| match req.path.as_str() {
+            "/api/client/bootstrap" => {
+                let host = req.headers.get("host").cloned().unwrap_or_default();
+                let auth = req.headers.get("authorization").map(String::as_str).unwrap_or("");
+                let who = match auth {
+                    "Bearer tok-owner" => "owner",
+                    "Bearer tok-alice" => "alice",
+                    "Bearer tok-bob" => "bob",
+                    _ => "unknown",
+                };
+                (
+                    200,
+                    vec![],
+                    format!(
+                        r#"{{"navidrome":{{"base_url":"http://{host}/nd-{who}","username":"nd-{who}","subsonic_salt":"salt-{who}","subsonic_token":"tok-{who}","api_version":"1.16.1","client_name":"Soulbeet"}}}}"#
+                    ),
+                )
+            }
+            _ => (404, vec![], "not found".into()),
+        })
+        .await;
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let rt = Arc::new(Runtime::new(
+            temp_dir(),
+            &map(json!({"station_account": "vp-bob"})),
+            Arc::new(RecordingHost { tx }),
+        ));
+        {
+            let mut tokens = rt.tokens.lock().unwrap();
+            tokens.default = Some(creds_full("tok-owner", "owner", 0, "sec-owner"));
+            tokens.bound.insert(
+                "vp-alice".into(),
+                creds_full("tok-alice", "alice", 0, "sec-alice"),
+            );
+            tokens.bound.insert("vp-bob".into(), creds_full("tok-bob", "bob", 0, "sec-bob"));
+        }
+        rt.api.set_urls(&srv.url, "");
+
+        handle(&rt, confident_speaker("vp-alice")).unwrap();
+
+        let params = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let (method, params) = rx.recv().await.expect("хост закрыт");
+                if method == "plugins.call" {
+                    return params;
+                }
+            }
+        })
+        .await
+        .expect("пуш кредов не пришёл");
+
+        assert_eq!(params["id"], "soulbeet-navidrome");
+        assert_eq!(params["tool"], "creds_update");
+        let payload = &params["arguments"];
+        assert_eq!(payload["proto"], 1);
+        assert!(payload.get("payload").is_none(), "пейлоад передаётся напрямую: {payload}");
+        assert_eq!(payload["default"]["username"], "nd-bob", "default — аккаунт станции (vp-bob)");
+        assert_eq!(payload["default"]["salt"], "salt-bob");
+        assert_eq!(payload["default"]["token"], "tok-bob");
+        assert_eq!(payload["default"]["base_url"], format!("{}/nd-bob", srv.url));
+        assert_eq!(payload["default"]["api_version"], "1.16.1");
+        assert_eq!(payload["default"]["client_name"], "Soulbeet");
+        assert_eq!(payload["speakers"]["vp-alice"]["username"], "nd-alice");
+        assert_eq!(payload["speakers"]["vp-alice"]["salt"], "salt-alice");
+        assert_eq!(payload["speakers"]["vp-alice"]["token"], "tok-alice");
+        assert_eq!(payload["speakers"]["vp-bob"]["username"], "nd-bob");
+        assert_eq!(payload["current"], "vp-alice");
+
+        let reqs = srv.requests();
+        let auths: Vec<Option<&str>> = reqs
+            .iter()
+            .map(|r| r.headers.get("authorization").map(String::as_str))
+            .collect();
+        assert!(auths.contains(&Some("Bearer tok-bob")), "bootstrap станции: {auths:?}");
+        assert!(auths.contains(&Some("Bearer tok-alice")), "bootstrap привязки: {auths:?}");
     }
 
     #[tokio::test]
@@ -453,7 +658,7 @@ mod tests {
             tokens.bound.get_mut("vp-alice").unwrap().auth_token = "tok-alice-old".into();
             tokens.bound.get_mut("vp-alice").unwrap().password = Some("pw-alice".into());
         }
-        handle(&rt, confident_speaker("vp-alice")).unwrap();
+        *rt.speaker.lock().unwrap() = Some("vp-alice".into());
 
         let reply = tools::handle(&rt, tool_call("mood_session", json!({}))).await.unwrap();
         assert_eq!(reply["ok"], true);
@@ -509,7 +714,7 @@ mod tests {
             tokens.bound.get_mut("vp-alice").unwrap().auth_token = "tok-alice-old".into();
             tokens.bound.get_mut("vp-alice").unwrap().password = Some("pw-old".into());
         }
-        handle(&rt, confident_speaker("vp-alice")).unwrap();
+        *rt.speaker.lock().unwrap() = Some("vp-alice".into());
 
         let err = tools::handle(&rt, tool_call("mood_session", json!({}))).await.unwrap_err();
         assert!(err.contains("привяжите заново"), "нет указания привязать заново: {err}");
@@ -538,9 +743,10 @@ mod tests {
         assert!(err.contains("alice"), "нет username в ошибке: {err}");
         assert!(err.contains("403"), "нет кода в ошибке: {err}");
         let reqs = srv.requests();
-        assert_eq!(reqs.len(), 1, "отката на default-токен быть не должно");
+        let previews: Vec<_> = reqs.iter().filter(|r| r.path == "/api/vibe/preview").collect();
+        assert_eq!(previews.len(), 1, "отката на default-токен быть не должно");
         assert_eq!(
-            reqs[0].headers.get("authorization").map(String::as_str),
+            previews[0].headers.get("authorization").map(String::as_str),
             Some("Bearer tok-alice")
         );
     }
@@ -575,9 +781,10 @@ mod tests {
         assert_eq!(order.speaker_user_id.as_deref(), Some("vp-alice"));
 
         let reqs = srv.requests();
-        assert_eq!(reqs.len(), 1);
+        let acquires: Vec<_> = reqs.iter().filter(|r| r.path == "/api/acquire-and-play").collect();
+        assert_eq!(acquires.len(), 1);
         assert_eq!(
-            reqs[0].headers.get("authorization").map(String::as_str),
+            acquires[0].headers.get("authorization").map(String::as_str),
             Some("Bearer tok-alice")
         );
     }

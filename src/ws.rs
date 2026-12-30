@@ -20,6 +20,8 @@ use tokio_tungstenite::{connect_async, MaybeTlsStream, WebSocketStream};
 
 const INITIAL_BACKOFF: Duration = Duration::from_secs(1);
 const MAX_BACKOFF: Duration = Duration::from_secs(30);
+pub(crate) const PLAYER_ID: &str = "soulbeet-navidrome";
+pub(crate) const PEER_HINT: &str = "Установи плеер soulbeet-navidrome";
 
 type WsStream = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
@@ -317,10 +319,10 @@ impl WsWorker {
                 let order = self.registry.remove(&request_id);
                 let (artist, title) = resolve_track(&order, &frame_artist, &frame_title);
                 let similar = order.as_ref().is_some_and(|o| o.similar_started);
-                let idle = match self.navidrome_state().await {
+                let idle = match self.state().await {
                     Ok(state) => !state.playing && state.track_title.is_none(),
                     Err(e) => {
-                        log!("WS: navidrome_state недоступен: {e}");
+                        log!("WS: state недоступен: {e}");
                         false
                     }
                 };
@@ -353,14 +355,14 @@ impl WsWorker {
         }
     }
 
-    async fn navidrome_state(&self) -> Result<PlayerState, String> {
-        let raw = plugin_call(&*self.host, "navidrome_state", json!({}), 5_000).await?;
+    async fn state(&self) -> Result<PlayerState, String> {
+        let raw = plugin_call(&*self.host, "state", json!({}), 5_000).await?;
         parse_state(&raw)
     }
 
     async fn play_song(&self, song_id: &str) {
         let args = json!({"ids": [song_id]});
-        if let Err(e) = plugin_call(&*self.host, "navidrome_play_ids", args, 15_000).await {
+        if let Err(e) = plugin_call(&*self.host, "play_ids", args, 15_000).await {
             log!("WS: не удалось включить трек {}: {}", song_id, e);
         }
     }
@@ -373,8 +375,23 @@ impl WsWorker {
 }
 
 pub(crate) async fn plugin_call(host: &dyn Host, tool: &str, args: Value, timeout_ms: u64) -> Result<Value, String> {
-    let reply = host.call_plugin("navidrome", tool, args, timeout_ms).await?;
-    unwrap_plugin(reply)
+    let reply = host.call_plugin(PLAYER_ID, tool, args, timeout_ms).await?;
+    let missing = reply.get("code").and_then(Value::as_str) == Some("not_found");
+    match unwrap_plugin(reply) {
+        Ok(v) => Ok(v),
+        Err(_) if missing => Err(PEER_HINT.into()),
+        Err(e) => Err(e),
+    }
+}
+
+/// Установлен ли плеер пары. None — список недоступен (старое ядро/фейк), не блокируем.
+pub(crate) async fn peer_installed(host: &dyn Host) -> Option<bool> {
+    let list = host.call("plugins.list", Value::Null, Duration::from_secs(3)).await.ok()?;
+    let arr = list.as_array()?;
+    Some(
+        arr.iter()
+            .any(|p| p.get("id").and_then(Value::as_str) == Some(PLAYER_ID)),
+    )
 }
 
 pub(crate) fn unwrap_plugin(v: Value) -> Result<Value, String> {
@@ -404,7 +421,7 @@ struct PlayerState {
 
 fn parse_state(v: &Value) -> Result<PlayerState, String> {
     if !v.is_object() {
-        return Err("navidrome_state вернул не объект".into());
+        return Err("state вернул не объект".into());
     }
     let track_title = match v.get("track_title") {
         Some(Value::String(s)) if !s.trim().is_empty() => Some(s.clone()),
@@ -599,7 +616,7 @@ mod tests {
                 "timeout_ms": timeout_ms,
             });
             let _ = self.tx.send(RecordedCall { method: "plugins.call".into(), params });
-            let result = if tool == "navidrome_state" {
+            let result = if tool == "state" {
                 let state = self.state.lock().unwrap().clone();
                 json!({"ok": true, "result": state})
             } else {
@@ -733,11 +750,11 @@ mod tests {
         let calls = collect_until(&mut rx, |c| c.say() == Some("Скачалось, включаю")).await;
         let play = calls
             .iter()
-            .find(|c| c.tool() == Some("navidrome_play_ids"))
-            .expect("navidrome_play_ids");
-        assert_eq!(play.params["id"], "navidrome");
+            .find(|c| c.tool() == Some("play_ids"))
+            .expect("play_ids");
+        assert_eq!(play.params["id"], "soulbeet-navidrome");
         assert_eq!(play.params["arguments"]["ids"], json!(["song-1"]));
-        assert!(calls.iter().any(|c| c.tool() == Some("navidrome_state")));
+        assert!(calls.iter().any(|c| c.tool() == Some("state")));
         assert!(registry.is_empty());
     }
 
@@ -789,8 +806,8 @@ mod tests {
         let calls = collect_until(&mut rx, |c| c.say() == Some("Скачалось, включаю")).await;
         let play = calls
             .iter()
-            .find(|c| c.tool() == Some("navidrome_play_ids"))
-            .expect("navidrome_play_ids");
+            .find(|c| c.tool() == Some("play_ids"))
+            .expect("play_ids");
         assert_eq!(play.params["arguments"]["ids"], json!(["song-r"]));
         assert!(registry.is_empty(), "снимок должен оставить только живые заказы");
     }
@@ -817,7 +834,7 @@ mod tests {
             c.say() == Some("Не смог однозначно найти Маркер, уточните или закажите иначе")
         })
         .await;
-        let plays = calls.iter().filter(|c| c.tool() == Some("navidrome_play_ids")).count();
+        let plays = calls.iter().filter(|c| c.tool() == Some("play_ids")).count();
         let ready_says = calls.iter().filter(|c| c.say() == Some("Скачалось, включаю")).count();
         assert_eq!(plays, 1);
         assert_eq!(ready_says, 1);
@@ -843,7 +860,7 @@ mod tests {
             c.say() == Some("Кино — Группа крови скачался; скажите „включи“ когда захотите")
         })
         .await;
-        assert!(!calls.iter().any(|c| c.tool() == Some("navidrome_play_ids")));
+        assert!(!calls.iter().any(|c| c.tool() == Some("play_ids")));
         assert!(registry.is_empty());
     }
 
@@ -866,8 +883,8 @@ mod tests {
         let calls = collect_until(&mut rx, |c| c.say() == Some("Скачалось, включаю")).await;
         let play = calls
             .iter()
-            .find(|c| c.tool() == Some("navidrome_play_ids"))
-            .expect("navidrome_play_ids");
+            .find(|c| c.tool() == Some("play_ids"))
+            .expect("play_ids");
         assert_eq!(play.params["arguments"]["ids"], json!(["song-s"]));
         assert!(registry.is_empty());
     }

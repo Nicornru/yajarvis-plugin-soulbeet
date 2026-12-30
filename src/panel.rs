@@ -210,7 +210,7 @@ async fn check_connection_inner(rt: &Runtime) -> String {
             c
         }
     };
-    match api.bootstrap(&creds).await {
+    let base = match api.bootstrap(&creds).await {
         Ok(sub) => {
             let who = if creds.username.trim().is_empty() {
                 "аккаунт Soulbeet".to_string()
@@ -225,6 +225,35 @@ async fn check_connection_inner(rt: &Runtime) -> String {
             format!("Соединение с Soulbeet работает: {who}, {nd}.{note}")
         }
         Err(e) => format!("Соединение с Soulbeet есть, но bootstrap не удался: {e}"),
+    };
+    format!("{base}{}", panel_warnings(rt).await)
+}
+
+fn station_account_unset_with_bindings(rt: &Runtime) -> bool {
+    let unset = rt
+        .cfg
+        .read()
+        .unwrap()
+        .station_account
+        .as_deref()
+        .map(str::trim)
+        .unwrap_or("")
+        .is_empty();
+    unset && !rt.tokens.lock().unwrap().bound.is_empty()
+}
+
+async fn panel_warnings(rt: &Runtime) -> String {
+    let mut warnings = Vec::new();
+    if station_account_unset_with_bindings(rt) {
+        warnings.push("выбери аккаунт станции в настройках Soulbeet".to_string());
+    }
+    if crate::ws::peer_installed(&*rt.host).await == Some(false) {
+        warnings.push("установи плеер soulbeet-navidrome".to_string());
+    }
+    if warnings.is_empty() {
+        String::new()
+    } else {
+        format!(" Внимание: {}.", warnings.join("; "))
     }
 }
 
@@ -653,6 +682,41 @@ fn unbind_user(rt: &Runtime, step: &str, value: &str) -> Value {
 
 // ───────────────────────────── widgets ─────────────────────────────
 
+/// Живая страница: варианты station_account из аккаунтов с токенами (владелец + привязки).
+pub fn page_render(rt: &Runtime, _params: Value) -> Result<Value, String> {
+    let mut options = Vec::new();
+    {
+        let tokens = rt.tokens.lock().unwrap();
+        if let Some(d) = &tokens.default {
+            let who = one_line(&d.username, 60);
+            let label = if who.is_empty() { "Владелец".to_string() } else { format!("Владелец — {who}") };
+            options.push(json!({"value": "", "label": label}));
+        }
+        let names = voiceprint_names(&rt.dir);
+        let mut entries: Vec<_> = tokens.bound.iter().collect();
+        entries.sort_by(|a, b| a.0.cmp(&b.0));
+        for (vp, creds) in entries {
+            let name = names.get(vp).map(String::as_str).unwrap_or("");
+            let label = prompt_safe_label(name, &creds.username, vp);
+            options.push(json!({"value": vp, "label": label}));
+        }
+    }
+    let warning = station_account_unset_with_bindings(rt);
+    let hint = if warning {
+        "выбери аккаунт станции: есть привязки, сейчас по умолчанию — владелец".to_string()
+    } else {
+        "Какой аккаунт Soulbeet использовать по умолчанию для колонки (пусто — владелец).".to_string()
+    };
+    Ok(json!({
+        "fields": {
+            "station_account": {
+                "options": options,
+                "hint": hint,
+            }
+        }
+    }))
+}
+
 pub async fn widget_render(rt: &Runtime, params: Value) -> Result<Value, String> {
     let id = params.get("id").and_then(Value::as_str).unwrap_or("");
     match id {
@@ -867,6 +931,19 @@ mod tests {
 
     impl Host for NoopHost {
         fn call<'a>(&'a self, _method: &'a str, _params: Value, _timeout: Duration) -> HostFut<'a> {
+            Box::pin(async { Ok(json!({"ok": true, "result": Value::Null})) })
+        }
+    }
+
+    struct PeerlessHost;
+
+    impl Host for PeerlessHost {
+        fn call<'a>(&'a self, method: &'a str, _params: Value, _timeout: Duration) -> HostFut<'a> {
+            if method == "plugins.list" {
+                return Box::pin(async {
+                    Ok(json!([{"id": "other", "name": "Другой", "version": "1.0.0", "tools": [{"name": "x"}]}]))
+                });
+            }
             Box::pin(async { Ok(json!({"ok": true, "result": Value::Null})) })
         }
     }
@@ -1484,6 +1561,57 @@ mod tests {
         assert_eq!(me.headers.get("authorization").map(String::as_str), Some("Bearer tok-default"));
     }
 
+    #[test]
+    fn page_render_lists_token_accounts_and_warns_station_account() {
+        let rt = Runtime::new(temp_dir(), &map(json!({})), Arc::new(NoopHost));
+        write_voiceprints(&rt.dir, serde_json::from_str(VOICEPRINTS).unwrap());
+        {
+            let mut tokens = rt.tokens.lock().unwrap();
+            tokens.default = Some(creds("tok-owner", "owner", "u-1"));
+            tokens
+                .bound
+                .insert("vp-alice".into(), creds("tok-alice", "alice", "u-alice"));
+        }
+        let page = page_render(&rt, json!({})).unwrap();
+        let options = page["fields"]["station_account"]["options"].as_array().unwrap();
+        assert_eq!(options[0]["value"], "");
+        assert!(options[0]["label"].as_str().unwrap().contains("owner"));
+        let alice = options.iter().find(|o| o["value"] == "vp-alice").expect("vp-alice");
+        let label = alice["label"].as_str().unwrap();
+        assert!(label.contains("Алиса") && label.contains("alice"), "{label}");
+        assert!(page["fields"]["station_account"]["hint"].as_str().unwrap().contains("выбери аккаунт станции"));
+
+        rt.cfg.write().unwrap().station_account = Some("vp-alice".into());
+        let page = page_render(&rt, json!({})).unwrap();
+        assert!(!page["fields"]["station_account"]["hint"].as_str().unwrap().contains("выбери аккаунт станции"));
+    }
+
+    #[tokio::test]
+    async fn panel_warns_station_account_when_unset_with_bindings() {
+        let srv = MockServer::start(login_ok_server()).await;
+        let rt = make_rt(&srv.url, json!({}));
+        rt.tokens
+            .lock()
+            .unwrap()
+            .bound
+            .insert("vp-alice".into(), creds("tok-alice", "alice", "u-alice"));
+        let m = call_action(&rt, "check-connection", "", "").await["message"].clone();
+        let m = m.as_str().unwrap();
+        assert!(m.contains("выбери аккаунт станции"), "нет предупреждения про аккаунт станции: {m}");
+        assert!(m.contains("работает"), "{m}");
+    }
+
+    #[tokio::test]
+    async fn panel_warns_missing_player() {
+        let srv = MockServer::start(login_ok_server()).await;
+        let rt = Runtime::new(temp_dir(), &map(json!({})), Arc::new(PeerlessHost));
+        rt.tokens.lock().unwrap().default = Some(creds("tok-default", "owner", "u-1"));
+        rt.api.set_urls(&srv.url, "");
+        let m = call_action(&rt, "check-connection", "", "").await["message"].clone();
+        let m = m.as_str().unwrap();
+        assert!(m.contains("установи плеер soulbeet-navidrome"), "нет предупреждения о плеере: {m}");
+    }
+
     #[tokio::test]
     async fn check_connection_failure_messages() {
         // Неверный логин/пароль.
@@ -1743,5 +1871,14 @@ mod tests {
             assert!((5..=3600).contains(&refresh));
         }
         assert_eq!(wids, HashSet::from(["progress".to_string(), "stat".to_string()]));
+        assert_eq!(manifest["live_page"], true);
+        let settings = manifest["settings"].as_array().expect("settings");
+        assert!(!settings.iter().any(|s| s["key"] == "pairing_code"), "pairing_code срезан");
+        let station = settings
+            .iter()
+            .find(|s| s["key"] == "station_account")
+            .expect("station_account");
+        assert_eq!(station["type"], "select");
+        assert!(station.get("options").is_none(), "options наполняет live_page");
     }
 }
