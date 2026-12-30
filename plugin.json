@@ -11,7 +11,7 @@
   "category": "media",
   "min_core": "0.11.9",
   "provides": ["tools", "events"],
-  "permissions": ["tools", "events", "plugins"],
+  "permissions": ["tools", "events", "plugins", "say"],
   "settings": [
     {
       "key": "url_lan",

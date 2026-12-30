@@ -3,6 +3,7 @@
 mod api;
 mod state;
 
+use jarvis_plugin_sdk::process::HostLink;
 use jarvis_plugin_sdk::{process, Map, Plugin, Response, Value};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, RwLock};
@@ -10,6 +11,8 @@ use std::sync::{Arc, Mutex, RwLock};
 macro_rules! log {
     ($($t:tt)*) => { eprintln!("soulbeet: {}", format!($($t)*)) };
 }
+
+mod ws;
 
 #[derive(Clone, serde::Deserialize)]
 #[serde(default)]
@@ -60,8 +63,9 @@ impl Settings {
 struct Runtime {
     dir: PathBuf,
     cfg: RwLock<Settings>,
-    tokens: Mutex<state::Tokens>,
-    api: api::SoulbeetClient,
+    tokens: Arc<Mutex<state::Tokens>>,
+    api: Arc<api::SoulbeetClient>,
+    orders: Arc<ws::OrderRegistry>,
 }
 
 impl Runtime {
@@ -69,7 +73,13 @@ impl Runtime {
         let tokens = state::load_json(&dir.join("tokens.json")).unwrap_or_default();
         let cfg = Settings::from_map(settings);
         let api = api::SoulbeetClient::new(&cfg.url_lan, &cfg.url_public);
-        Self { dir, cfg: RwLock::new(cfg), tokens: Mutex::new(tokens), api }
+        Self {
+            dir,
+            cfg: RwLock::new(cfg),
+            tokens: Arc::new(Mutex::new(tokens)),
+            api: Arc::new(api),
+            orders: Arc::new(ws::OrderRegistry::new()),
+        }
     }
 }
 
@@ -97,12 +107,20 @@ impl Plugin for SoulbeetPlugin {
     fn stop(&self) {}
 }
 
-/// Фоновые воркеры (WebSocket загрузок, refresh токенов) подключаются в задачах 6–7.
-fn spawn_workers(_rt: Arc<Runtime>) {}
+/// Фоновые воркеры: WebSocket событий загрузок Soulbeet (refresh токенов — Task 9).
+fn spawn_workers(rt: Arc<Runtime>, host: HostLink) {
+    ws::WsWorker::spawn(
+        rt.api.clone(),
+        rt.orders.clone(),
+        host,
+        rt.tokens.clone(),
+        rt.dir.join("tokens.json"),
+    );
+}
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> std::io::Result<()> {
-    process::serve_rpc(|init, _host| {
+    process::serve_rpc(|init, host| {
         let dir = std::env::current_dir().map_err(|e| format!("нет доступа к каталогу данных: {e}"))?;
         let rt = Arc::new(Runtime::new(dir, &init.settings));
         let cfg = rt.cfg.read().unwrap();
@@ -121,7 +139,7 @@ async fn main() -> std::io::Result<()> {
         );
         drop(tokens);
         drop(cfg);
-        spawn_workers(rt.clone());
+        spawn_workers(rt.clone(), host);
         Ok(Box::new(SoulbeetPlugin { rt }))
     })
     .await

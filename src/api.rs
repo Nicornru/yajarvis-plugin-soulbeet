@@ -235,7 +235,8 @@ impl SoulbeetClient {
         }
     }
 
-    async fn send(&self, spec: ReqSpec) -> Result<Reply, ApiError> {
+    /// Базовые адреса без дублей: LAN первым, затем публичный.
+    pub fn base_urls(&self) -> Vec<String> {
         let (lan, public) = self.urls.read().map(|u| u.clone()).unwrap_or_default();
         let mut bases: Vec<String> = Vec::new();
         if !lan.is_empty() {
@@ -244,6 +245,11 @@ impl SoulbeetClient {
         if !public.is_empty() && !bases.contains(&public) {
             bases.push(public);
         }
+        bases
+    }
+
+    async fn send(&self, spec: ReqSpec) -> Result<Reply, ApiError> {
+        let bases = self.base_urls();
         if bases.is_empty() {
             return Err(ApiError::Url("не задан ни url_lan, ни url_public".into()));
         }
