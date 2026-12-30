@@ -209,4 +209,8 @@ python3 tools/package.py           # dist/*.zip + dist/SHA256SUMS
 
 - Платформа и API плагинов: [newfpv/YaJarvis](https://github.com/newfpv/YaJarvis) —
   plugin SDK, Rust-рантайм, `docs/PLUGIN-AGENT.md`.
+- Мультиаккаунт по голосу (событие `dialog.speaker`, мастер привязки, действия
+  `bind-user` / `list-bindings` / `unbind-user`) сделан по образцу плагина
+  [xpoh697/yajarvis-plugin-music-assistant](https://github.com/xpoh697/yajarvis-plugin-music-assistant)
+  (MIT, © 2026 xpoh697).
 - Автор: **Nicornru**.
