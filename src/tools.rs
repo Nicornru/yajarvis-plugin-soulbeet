@@ -18,8 +18,8 @@ pub fn schemas() -> Vec<Value> {
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "artist": {"type": "string", "description": "Исполнитель (выдели из запроса пользователя)"},
-                    "title": {"type": "string", "description": "Название трека"},
+                    "artist": {"type": "string", "description": "Исполнитель из запроса пользователя (не пиши unknown; если не назван — уточни)"},
+                    "title": {"type": "string", "description": "Точное название трека из запроса пользователя (не пиши unknown; если не назван — уточни)"},
                     "user_confirmed": {"type": "boolean", "description": "Пользователь явно согласился скачать трек с Soulseek (false — согласия ещё нет)"}
                 },
                 "required": ["artist", "title", "user_confirmed"]
@@ -176,6 +176,9 @@ async fn order(rt: &Runtime, args: &Value) -> Result<Value, String> {
     if artist.is_empty() || title.is_empty() {
         return Ok(json!({"ok": false, "hint": "Нужны исполнитель и название трека"}));
     }
+    if is_placeholder(&artist) || is_placeholder(&title) {
+        return Ok(json!({"ok": false, "hint": "Уточни у пользователя исполнителя и точное название трека; не передавай unknown или «неизвестно»"}));
+    }
     let (on_missing, while_downloading) = {
         let cfg = rt.cfg.read().unwrap();
         (cfg.on_missing.clone(), cfg.while_downloading.clone())
@@ -211,10 +214,12 @@ async fn order(rt: &Runtime, args: &Value) -> Result<Value, String> {
                 rt.orders.mark_similar_started(&request_id);
                 similar_started = true;
             }
-            let instruction = match while_downloading.as_str() {
-                "similar" => "скажи, что скачиваешь и уже включил похожее",
-                "ask" => "спроси, включить ли похожее",
-                _ => "скажи, что скачиваешь",
+            let instruction = if while_downloading == "similar" {
+                if similar_started { "скажи, что скачиваешь и уже включил похожее" } else { "скажи, что скачиваешь" }
+            } else if while_downloading == "ask" {
+                "спроси, включить ли похожее"
+            } else {
+                "скажи, что скачиваешь"
             };
             Ok(json!({
                 "ok": true,
@@ -225,6 +230,13 @@ async fn order(rt: &Runtime, args: &Value) -> Result<Value, String> {
             }))
         }
     }
+}
+
+fn is_placeholder(s: &str) -> bool {
+    matches!(
+        s.trim().to_lowercase().as_str(),
+        "unknown" | "неизвестно" | "неизвестен" | "неизвестна" | "неизвестный" | "none" | "null" | "n/a" | "na" | "?" | "трек" | "песня" | "название"
+    )
 }
 
 /// Подбор похожего при заказе: bootstrap -> search3(artist) -> до 15 треков -> play_ids.
@@ -870,6 +882,26 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn order_rejects_placeholder_title_and_artist() {
+        let srv = MockServer::start(|_| (500, vec![], "должен не вызываться".into())).await;
+        let (host, _rx) = FakeHost::new();
+        let rt = make_rt(&srv.url, json!({"on_missing": "always", "while_downloading": "similar"}), host);
+        for args in [
+            json!({"artist": "Михаил Круг", "title": "unknown", "user_confirmed": true}),
+            json!({"artist": "неизвестно", "title": "По кочкам", "user_confirmed": true}),
+        ] {
+            let reply = handle(&rt, tool_call("soulbeet_order", args)).await.unwrap();
+            assert_eq!(reply["ok"], false);
+            assert_eq!(
+                reply["hint"],
+                "Уточни у пользователя исполнителя и точное название трека; не передавай unknown или «неизвестно»"
+            );
+        }
+        assert!(srv.requests().is_empty());
+        assert!(rt.orders.is_empty());
+    }
+
+    #[tokio::test]
     async fn order_ask_unconfirmed_refuses_with_hint_and_no_api_call() {
         let srv = MockServer::start(|_| (500, vec![], "должен не вызываться".into())).await;
         let (host, mut rx) = FakeHost::new();
@@ -912,7 +944,7 @@ mod tests {
                 let songs: Vec<Value> = (1..=20)
                     .map(|i| json!({"id": format!("sim-{i}"), "title": format!("T{i}"), "artist": "Кино"}))
                     .collect();
-                (200, vec![], json!({"subsonic-response":{"status":"ok","search3Result":{"song":songs}}}).to_string())
+                (200, vec![], json!({"subsonic-response":{"status":"ok","searchResult3":{"song":songs}}}).to_string())
             }
             _ => (404, vec![], "not found".into()),
         })
@@ -977,6 +1009,7 @@ mod tests {
         assert_eq!(reply["ok"], true);
         assert_eq!(reply["request_id"], "req-f");
         assert_eq!(reply["similar_started"], false);
+        assert_eq!(reply["instruction"], "скажи, что скачиваешь");
         let order = rt.orders.get("req-f").expect("заказ зарегистрирован несмотря на сбой похожего");
         assert!(!order.similar_started);
         assert!(plugin_calls(&mut rx).is_empty(), "похожее не включено");
