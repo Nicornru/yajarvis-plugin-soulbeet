@@ -9,6 +9,7 @@
   "main": "soulbeet",
   "api": 2,
   "category": "media",
+  "icon": "icon.svg",
   "min_core": "0.11.9",
   "provides": ["tools", "events"],
   "permissions": ["tools", "events", "plugins", "say"],

@@ -1,0 +1,200 @@
+# Soulbeet — плагин YaJarvis
+
+Rust-плагин для голосового доступа к **Soulbeet** (Soulseek через slskd,
+библиотека и воспроизведение через Navidrome). Работает в паре с Lua-плагином
+`navidrome`: Soulbeet-плагин — «мозг» (заказ и загрузка музыки, moods, статус,
+импорт плейлистов, умный плейлист, привязка голосов к аккаунтам), `navidrome` —
+плеер (воспроизведение, очереди, обложки, лайки, дневные миксы и волна).
+
+## Что умеет
+
+### Голосовые инструменты (LLM)
+
+- `soulbeet_order(artist, title, user_confirmed)` — заказ трека и включение,
+  когда он скачается. Нужно явное согласие (`user_confirmed=true`); при
+  `on_missing="ask"` без него возвращает подсказку «спроси пользователя».
+  Имеющийся трек включается сразу; пока трек качается, играет похожее (по
+  `while_downloading`).
+- `mood_session` — до 50 треков под настроение через `/api/vibe/preview`
+  (энергия, BPM, настроения, стили, ротация), ставит их вперемешку через
+  `navidrome_play_ids` и запоминает число найденных для виджета «Библиотека».
+- `downloads_status` — активные заказы и задания импорта плейлистов.
+- `import_playlist(url, name?)` — импорт по ссылке (preview → commit), счётчики:
+  в библиотеке / в очереди / отклонено.
+- `soulbeet_smart_playlist(tracks, shuffle)` — при включённом
+  `smart_playlist_enabled` проверяет треки поиском в Navidrome (4 с на трек),
+  убирает дубли, найденные ставит в очередь, промахи и лишние сверх лимита
+  возвращает для замены.
+
+### Фон и связка с navidrome
+
+- **WebSocket-воркер** слушает `/api/downloads/updates`: готовый трек включает
+  через `navidrome_play_ids` (запущенное плагином похожее заменяет без вопроса;
+  при занятом плеере сообщает через `say`), об ошибке загрузки говорит голосом.
+  При 401 токен владельца продлевается по HTTP, соединение переподключается.
+- **Продление токенов** раз в сутки, если до истечения ≤ 7 дней; `tokens.json`
+  сохраняется атомарно.
+- **Дневные миксы и волна** («включи дневной микс», «включи музыку») и
+  **лайки** («нравится» → star/unstar в Navidrome, кормит discovery Soulbeet)
+  реализованы в Lua-плагине `navidrome`, не здесь.
+
+## Требования
+
+- Ядро **YaJarvis ≥ 0.11.9 на всех станциях** (`dialog.speaker`, event-рассылка).
+- Soulbeet с slskd и Navidrome; для мультиаккаунта — household-пользователи
+  в Soulbeet.
+- Lua-плагин `navidrome` с инструментами `navidrome_play_ids` /
+  `navidrome_enqueue_ids`, воспроизведением, миксами и лайками.
+- Манифест: `kind: "rust"`, `api: 2`, `min_core: "0.11.9"`, `provides:
+  ["tools", "events"]`, `permissions: ["tools", "events", "plugins", "say"]` —
+  инструменты, событие `dialog.speaker`, вызов инструментов `navidrome`,
+  голосовые уведомления.
+
+## Установка и обновление
+
+ZIP из GitHub Releases ставится и обновляется через веб-панель YaJarvis
+(«Плагины» → установить/обновить из файла):
+
+- `jarvis-plugin-arm64.zip` — станции arm64 (aarch64/musl);
+- `jarvis-plugin-armv7.zip` — станции armv7 (armhf/musl);
+- `jarvis-plugin-android-arm64.zip` — станции на Android (Станция 1 и др.).
+
+В ZIP лежат `plugin.json` (с подставленным `arch`), бинарник `soulbeet` и
+`icon.svg`. После установки заполните настройки и нажмите «Проверить
+соединение».
+
+## Настройки
+
+| Ключ | Тип | По умолч. | Описание |
+|---|---|---|---|
+| `url_lan` | text | — | Локальный адрес, напр. `http://192.168.1.10:3000`; пробуется первым. |
+| `url_public` | text | — | Внешний адрес, напр. `https://soulbeet.example.com`; запасной, нужен публичный HTTPS с валидным сертификатом. |
+| `pairing_code` | password | — | Одноразовый код из веб-клиента Soulbeet: вход владельца по коду без пароля, пока нет валидного токена. |
+| `username` | text | — | Логин аккаунта владельца по умолчанию. |
+| `password` | password | — | Пароль владельца (вход и продление токена). |
+| `on_missing` | select | `ask` | Нет трека в библиотеке: `ask` — спрашивать, `always` — качать сразу, `nothing` — не качать. |
+| `while_downloading` | select | `similar` | Пока трек качается: `similar` — включить похожее, `silent` — ждать, `ask` — спросить. |
+| `smart_playlist_enabled` | bool | `false` | Разрешить умный плейлист. |
+| `smart_playlist_length` | number | `15` | Максимум треков в умном плейлисте (1–30). |
+
+Принимаются `http://` и `https://`; TLS — rustls + webpki-roots (самоподписанные
+сертификаты не подходят). WebSocket: `ws://` для HTTP, `wss://` для HTTPS.
+
+## Кнопки панели
+
+- `check-connection` «Проверить соединение» — проверяет токен (`/api/auth/me`)
+  или входит по коду привязки / логину и паролю, делает `bootstrap`, сохраняет
+  токен владельца.
+- `downloads-status` «Статус загрузок» — активные заказы и импорт плейлистов.
+- `import-playlist` «Импортировать плейлист» — мастер: `url` → `name` (пусто —
+  название из источника) → commit и счётчики.
+- `bind-user` «Привязать пользователя» — мастер: голосовой пользователь из
+  `voiceprints.json` → код привязки из веб-клиента Soulbeet → `redeem_pairing`;
+  токен сохраняется в `tokens.json` под id пользователя.
+- `list-bindings` «Привязки» — пользователь → логин и id Soulbeet (без токенов).
+- `unbind-user` «Отвязать пользователя» — удаляет привязку.
+
+Кнопка **«Обновить миксы» пока не реализована** (нужен отдельный триггер
+обновления миксов — отложено).
+
+## Виджеты
+
+- `progress` «Загрузки» (15 с): активные заказы текущего запуска — процент
+  **по стадиям** (acquiring/importing/indexing), не по байтам — и активные
+  задания импорта из Soulbeet. Нет активных — пустые блоки, панель пишет
+  «Нет данных от плагина.»
+- `stat` «Библиотека» (60 с): число треков последнего `mood_session` и название
+  подборки. До первой mood-сессии и после перезапуска — «Нет данных от
+  плагина.»
+
+## Голосовые сценарии
+
+- «Включи <исполнитель> — <трек>»: ассистент проверяет Navidrome; если трека
+  нет — по `on_missing` спрашивает разрешение, качает сразу или отказывает.
+  После явного «да» — `soulbeet_order` с `user_confirmed=true`; на время
+  загрузки похожее/тишина/вопрос по `while_downloading`; готовый трек
+  включается сам (или звучит сообщение).
+- «Включи спокойное / под настроение» — `mood_session`; «что с загрузками?» —
+  `downloads_status`; «импортируй плейлист <ссылка>» — `import_playlist`;
+  «собери плейлист для тренировки» — `soulbeet_smart_playlist` (LLM предлагает
+  треки, плагин проверяет их в Navidrome и ставит найденные).
+- «Включи дневной микс», «включи музыку», «нравится» — пути Lua-плагина
+  `navidrome`.
+
+**Мультиаккаунт по голосу.** Ядро шлёт `dialog.speaker` с уверенно опознанным
+voiceprint-id. Если для него есть привязка в `tokens.json`, заказы/moods/импорт/
+умный плейлист идут от его аккаунта Soulbeet, иначе — от аккаунта владельца.
+При 401/403 персонального токена — явная ошибка «пользователя нужно
+перепривязать», без тихого отката. `dialog.ended` или неуверенное совпадение
+возвращают аккаунт владельца.
+
+## Безопасность и состояние
+
+- `tokens.json` в каталоге данных плагина: `default` (владелец) и `bound`
+  (ключ — voiceprint-id). Запись атомарная (tmp + `fsync` + `rename`), на Unix
+  права `0600`.
+- Для привязанных пользователей пароли не хранятся, код привязки не
+  сохраняется — только токен и секрет продления. Логин/пароль владельца — в
+  настройках ядра.
+- Токены и коды не попадают в сообщения панели и логи (ошибки чистятся от
+  секретов). Не делитесь `tokens.json` и логами с токенами.
+- Продление токенов раз в сутки; при неудаче токен остаётся прежним, следующая
+  попытка через сутки.
+- Адреса: сначала `url_lan`, при недоступности — `url_public` (для HTTP и
+  WebSocket).
+
+## Сборка и проверка
+
+Нужны Rust stable, Python 3 (stdlib), доступ к git-зависимости
+`jarvis-plugin-sdk` из `newfpv/YaJarvis`; для musl с TLS (ring) — кросс-C-
+компилятор, для Android — NDK r25+.
+
+```bash
+cargo test --locked
+
+rustup target add aarch64-unknown-linux-musl armv7-unknown-linux-musleabihf aarch64-linux-android
+CC_aarch64_unknown_linux_musl=aarch64-linux-gnu-gcc \
+  cargo build --release --locked --target aarch64-unknown-linux-musl
+CC_armv7_unknown_linux_musleabihf=arm-linux-gnueabihf-gcc \
+  cargo build --release --locked --target armv7-unknown-linux-musleabihf
+
+ndk=/opt/android-ndk-r25c
+clang=$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android23-clang
+CC_aarch64_linux_android=$clang AR_aarch64_linux_android=$(dirname $clang)/llvm-ar \
+  CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=$clang \
+  cargo build --release --locked --target aarch64-linux-android
+
+python3 tools/package.py --check   # только проверка, ничего не пишет
+python3 tools/package.py           # dist/*.zip + dist/SHA256SUMS
+```
+
+На Windows: `python tools\package.py --check`, тесты —
+`cargo +stable-x86_64-pc-windows-gnu test --locked`. `--check` проверяет
+манифест, иконку (≤16 КБ, safe SVG) и ELF/e_machine всех трёх бинарников.
+
+## Релиз
+
+`.github/workflows/release.yml` запускается на тег `v*` и вручную
+(`workflow_dispatch`): `cargo test --locked`, установка
+`gcc-aarch64-linux-gnu`/`gcc-arm-linux-gnueabihf` для ring, сборка трёх
+таргетов (musl + `aarch64-linux-android` через NDK), `tools/package.py`,
+артефакты `jarvis-plugin-{arm64,armv7,android-arm64}.zip` и `SHA256SUMS`; на
+теге — `gh release create`. Для публикации нужны git-remote и push тега
+(`git tag v0.1.0 && git push origin v0.1.0`). Сейчас remote не настроен, тег и
+релиз `v0.1.0` не создавались.
+
+## Ограничения и что не проверено
+
+- Приёмка на живом железе (Tasks 12–13) не проводилась: станции, реальные
+  Soulbeet/slskd/Navidrome, голос и привязка голосов не проверены end-to-end.
+- Прогресс заказов — по стадиям, не по байтам; разбор полей заданий импорта —
+  эвристика, требует проверки на реальном ответе Soulbeet.
+- Виджет «Библиотека» скрыт до первой mood-сессии в текущем запуске.
+- Кнопки «Обновить миксы» нет.
+- WebSocket слушает события загрузок под токеном владельца (`default`); если
+  Soulbeet ограничивает события по пользователю, заказы привязанных
+  пользователей могут не получать событие готовности — проверить live.
+- Кросс-компиляция с TLS (ring) в Actions не запускалась (workflow не пушился);
+  первый прогон на теге нужно проверить.
+- Ошибки продления токенов повторяются раз в сутки.
+- HTTPS/WSS на живом Soulbeet не проверены (TLS добавлен в `e0e890f`).
