@@ -99,6 +99,40 @@ impl Runtime {
             panel: panel::Panel::default(),
         }
     }
+
+    /// Вход по логину/паролю из настроек: заменяет default-токен и сохраняет пароль для relogin.
+    async fn login_from_settings(&self) {
+        let (username, password) = {
+            let cfg = self.cfg.read().unwrap();
+            (
+                cfg.username.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string),
+                cfg.password.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string),
+            )
+        };
+        let (Some(username), Some(password)) = (username, password) else { return };
+        match self.api.login(&username, &password).await {
+            Ok(mut creds) => {
+                creds.password = Some(password);
+                let save = {
+                    let mut tokens = self.tokens.lock().unwrap();
+                    tokens.default = Some(creds);
+                    state::save_json_atomic(&self.dir.join("tokens.json"), &*tokens)
+                };
+                if let Err(e) = save {
+                    log!("вход выполнен, но токен не сохранён: {e}");
+                } else {
+                    log!("вход по логину/паролю из настроек выполнен: {username}");
+                }
+                events::spawn_push_creds(self);
+            }
+            Err(e) => log!("вход по логину/паролю из настроек не удался: {e}"),
+        }
+    }
+
+    fn spawn_login_from_settings(self: &Arc<Self>) {
+        let rt = self.clone();
+        tokio::spawn(async move { rt.login_from_settings().await });
+    }
 }
 
 struct SoulbeetPlugin {
@@ -120,6 +154,7 @@ impl Plugin for SoulbeetPlugin {
             cfg.smart_playlist_enabled
         );
         *self.rt.cfg.write().unwrap() = cfg;
+        self.rt.spawn_login_from_settings();
         events::spawn_push_creds(&self.rt);
     }
 
@@ -176,6 +211,7 @@ async fn main() -> std::io::Result<()> {
         drop(tokens);
         drop(cfg);
         spawn_workers(rt.clone(), host);
+        rt.spawn_login_from_settings();
         events::spawn_push_creds(&rt);
         Ok(Box::new(SoulbeetPlugin { rt }))
     })

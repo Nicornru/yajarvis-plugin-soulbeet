@@ -166,7 +166,7 @@ async fn check_connection_inner(rt: &Runtime) -> String {
     if let Some(c) = existing {
         match api.call(&c, Method::GET, "/api/auth/me", None).await {
             Ok(Value::Object(_)) => creds = Some(c),
-            Ok(_) | Err(ApiError::Auth { .. }) => {}
+            Ok(_) | Err(ApiError::Auth { .. }) | Err(ApiError::Relogin { .. }) => {}
             Err(e) => return format!("Проверка соединения не удалась: {e}"),
         }
     }
@@ -180,7 +180,10 @@ async fn check_connection_inner(rt: &Runtime) -> String {
             };
             let fresh = if let (Some(u), Some(p)) = (username, password) {
                 match api.login(&u, &p).await {
-                    Ok(c) => Ok(c),
+                    Ok(mut c) => {
+                        c.password = Some(p);
+                        Ok(c)
+                    }
                     Err(e) => Err(scrub(&e.to_string(), &[&p])),
                 }
             } else {
@@ -1538,6 +1541,7 @@ mod tests {
         assert_eq!(d.renewal_secret.as_deref(), Some("ren-owner"));
         assert_eq!(d.username, "owner");
         assert_eq!(d.user_id, "u-1");
+        assert_eq!(d.password.as_deref(), Some("pw-secret"), "пароль из настроек сохраняется для relogin");
 
         let reqs = srv.requests();
         assert!(reqs.iter().any(|r| r.path == "/api/auth/login"));
@@ -1559,6 +1563,107 @@ mod tests {
         assert!(!reqs.iter().any(|r| r.path == "/api/auth/login"), "живой токен не перелогинивается");
         let me = reqs.iter().find(|r| r.path == "/api/auth/me").unwrap();
         assert_eq!(me.headers.get("authorization").map(String::as_str), Some("Bearer tok-default"));
+    }
+
+    #[tokio::test]
+    async fn check_connection_recovers_from_failed_relogin_and_saves_settings_password() {
+        let srv = MockServer::start(|req| match req.path.as_str() {
+            "/api/auth/login" => {
+                let body: Value = serde_json::from_str(&req.body).unwrap_or(Value::Null);
+                if body["password"] == "pw-secret" {
+                    (
+                        200,
+                        vec![("Set-Cookie".into(), "auth_token=jwt-login; Path=/; HttpOnly".into())],
+                        r#"{"username":"owner","user_id":"u-1","role":"user"}"#.into(),
+                    )
+                } else {
+                    (401, vec![], "Session ended: sign in again".into())
+                }
+            }
+            "/api/auth/refresh" => (
+                200,
+                vec![
+                    ("Set-Cookie".into(), "auth_token=jwt-enrolled; Path=/; HttpOnly".into()),
+                    ("X-Soulbeet-Renewal".into(), "ren-owner".into()),
+                ],
+                "{}".into(),
+            ),
+            "/api/auth/me" => {
+                let ok = req.headers.get("authorization").map(String::as_str) == Some("Bearer jwt-enrolled");
+                if ok {
+                    (200, vec![], r#"{"username":"owner","user_id":"u-1","role":"user"}"#.into())
+                } else {
+                    (401, vec![], "Session ended: sign in again".into())
+                }
+            }
+            "/api/client/bootstrap" => (
+                200,
+                vec![],
+                r#"{"navidrome":{"base_url":"http://127.0.0.1:4533","username":"nd","subsonic_salt":"s","subsonic_token":"t","api_version":"1.16.1","client_name":"Soulbeet"}}"#.into(),
+            ),
+            _ => (404, vec![], "not found".into()),
+        })
+        .await;
+        let rt = make_rt(&srv.url, json!({"username": "owner", "password": "pw-secret"}));
+        {
+            let mut old = creds("tok-old", "owner", "u-1");
+            old.password = Some("old-pw".into());
+            rt.tokens.lock().unwrap().default = Some(old);
+        }
+
+        let reply = call_action(&rt, "check-connection", "", "").await;
+        let m = reply["message"].as_str().unwrap();
+        assert!(m.contains("работает"), "{m}");
+        for secret in ["pw-secret", "old-pw", "jwt-login", "jwt-enrolled", "ren-owner"] {
+            assert!(!m.contains(secret), "секрет {secret} в сообщении: {m}");
+        }
+        let saved: Tokens = load_json(&rt.dir.join("tokens.json")).expect("tokens.json");
+        let d = saved.default.expect("default creds");
+        assert_eq!(d.auth_token, "jwt-enrolled");
+        assert_eq!(d.password.as_deref(), Some("pw-secret"));
+        let logins: Vec<_> = srv.requests().into_iter().filter(|r| r.path == "/api/auth/login").collect();
+        assert_eq!(logins.len(), 2, "сначала relogin старым паролем, затем вход из настроек");
+    }
+
+    #[tokio::test]
+    async fn login_from_settings_logs_in_and_persists_password() {
+        let srv = MockServer::start(login_ok_server()).await;
+        let rt = make_rt(&srv.url, json!({"username": "owner", "password": "pw-secret"}));
+        rt.tokens.lock().unwrap().default = None;
+
+        rt.login_from_settings().await;
+
+        let saved: Tokens = load_json(&rt.dir.join("tokens.json")).expect("tokens.json");
+        let d = saved.default.expect("default creds");
+        assert_eq!(d.auth_token, "jwt-enrolled");
+        assert_eq!(d.password.as_deref(), Some("pw-secret"));
+        let reqs = srv.requests();
+        assert!(reqs.iter().any(|r| r.path == "/api/auth/login"));
+        assert!(reqs.iter().any(|r| r.path == "/api/auth/refresh"));
+    }
+
+    #[tokio::test]
+    async fn configure_logs_in_from_saved_credentials() {
+        let srv = MockServer::start(login_ok_server()).await;
+        let rt = Arc::new(Runtime::new(temp_dir(), &map(json!({})), Arc::new(NoopHost)));
+        let plugin = crate::SoulbeetPlugin { rt: rt.clone() };
+        jarvis_plugin_sdk::Plugin::configure(
+            &plugin,
+            map(json!({"url_lan": srv.url, "username": "owner", "password": "pw-secret"})),
+        );
+        let mut saved = None;
+        for _ in 0..100 {
+            if let Some(t) = load_json::<Tokens>(&rt.dir.join("tokens.json")) {
+                if t.default.is_some() {
+                    saved = Some(t);
+                    break;
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        let d = saved.expect("tokens.json после configure").default.expect("default creds");
+        assert_eq!(d.auth_token, "jwt-enrolled");
+        assert_eq!(d.password.as_deref(), Some("pw-secret"));
     }
 
     #[test]

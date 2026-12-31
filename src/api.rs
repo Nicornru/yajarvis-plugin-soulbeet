@@ -486,7 +486,16 @@ impl SoulbeetClient {
             user_id: value_string(body.get("user_id")).unwrap_or_default(),
             password: None,
         };
-        self.enroll(creds).await
+        let initial = creds.clone();
+        match self.enroll(creds).await {
+            Ok(c) => Ok(c),
+            // Сервер может отклонить enroll (401), но токен входа уже рабочий — живём без продления.
+            Err(ApiError::Auth { .. }) => {
+                eprintln!("soulbeet: enroll после входа отклонён (401), токен входа без продления");
+                Ok(initial)
+            }
+            Err(e) => Err(e),
+        }
     }
 
     pub async fn refresh(&self, creds: &Creds) -> Result<Creds, ApiError> {
@@ -1151,6 +1160,31 @@ mod tests {
             Err(e) => e,
         };
         assert_eq!(err, ApiError::Server { code: 401, message: "неверный логин или пароль".into() });
+    }
+
+    #[tokio::test]
+    async fn login_uses_login_token_when_enrollment_401() {
+        let jwt1 = fake_jwt(EXP);
+        let srv = MockServer::start({
+            let jwt1 = jwt1.clone();
+            move |req| match req.path.as_str() {
+                "/api/auth/login" => (
+                    200,
+                    vec![set_cookie("auth_token", &jwt1)],
+                    r#"{"username":"alice","user_id":"u-1","role":"user"}"#.into(),
+                ),
+                "/api/auth/refresh" => (401, vec![], "enrollment rejected".into()),
+                _ => (404, vec![], "not found".into()),
+            }
+        })
+        .await;
+        let client = SoulbeetClient::new(&srv.url, "");
+        let c = client.login("alice", "pw").await.expect("login без enroll");
+        assert_eq!(c.auth_token, jwt1);
+        assert_eq!(c.renewal_secret, None);
+        assert_eq!(c.username, "alice");
+        assert_eq!(c.user_id, "u-1");
+        assert_eq!(srv.requests().len(), 2);
     }
 
     #[tokio::test]
