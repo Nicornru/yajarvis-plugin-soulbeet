@@ -148,7 +148,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -495,7 +495,7 @@ checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
 [[package]]
 name = "jarvis-plugin-sdk"
 version = "0.1.0"
-source = "git+https://github.com/newfpv/YaJarvis#165a92df2ffaa20f645eb7b536538e1f8d4e62a6"
+source = "git+https://github.com/newfpv/YaJarvis?rev=1a09ac6b2a3e7178b21252a7083d08ffc5449953#1a09ac6b2a3e7178b21252a7083d08ffc5449953"
 dependencies = [
  "base64 0.22.1",
  "serde",
@@ -654,7 +654,7 @@ dependencies = [
  "once_cell",
  "socket2",
  "tracing",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -957,7 +957,7 @@ dependencies = [
 
 [[package]]
 name = "soulbeet"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "base64 0.22.1",
  "futures-util",

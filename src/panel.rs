@@ -715,8 +715,11 @@ pub fn page_render(rt: &Runtime, _params: Value) -> Result<Value, String> {
             "station_account": {
                 "options": options,
                 "hint": hint,
+                "tone": if warning { "warn" } else { "ok" },
             }
-        }
+        },
+        // 0.11.10: обновлять страницу, когда список привязок меняется в другой вкладке.
+        "refresh_s": 30
     }))
 }
 
@@ -1685,10 +1688,13 @@ mod tests {
         let label = alice["label"].as_str().unwrap();
         assert!(label.contains("Алиса") && label.contains("alice"), "{label}");
         assert!(page["fields"]["station_account"]["hint"].as_str().unwrap().contains("выбери аккаунт станции"));
+        assert_eq!(page["fields"]["station_account"]["tone"], "warn");
+        assert_eq!(page["refresh_s"], 30);
 
         rt.cfg.write().unwrap().station_account = Some("vp-alice".into());
         let page = page_render(&rt, json!({})).unwrap();
         assert!(!page["fields"]["station_account"]["hint"].as_str().unwrap().contains("выбери аккаунт станции"));
+        assert_eq!(page["fields"]["station_account"]["tone"], "ok");
     }
 
     #[tokio::test]
@@ -1977,6 +1983,11 @@ mod tests {
         }
         assert_eq!(wids, HashSet::from(["progress".to_string(), "stat".to_string()]));
         assert_eq!(manifest["live_page"], true);
+        assert_eq!(manifest["version"], env!("CARGO_PKG_VERSION"));
+        assert_eq!(manifest["min_core"], "0.11.10");
+        assert_eq!(manifest["depends"], json!(["soulbeet-navidrome"]));
+        assert_eq!(manifest["types"], json!(["music", "tools"]));
+        assert_eq!(manifest["homepage"], "https://github.com/Nicornru/yajarvis-plugin-soulbeet");
         let settings = manifest["settings"].as_array().expect("settings");
         assert!(!settings.iter().any(|s| s["key"] == "pairing_code"), "pairing_code срезан");
         let station = settings

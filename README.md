@@ -2,7 +2,7 @@
 
 Rust-плагин для голосового доступа к **Soulbeet** (Soulseek через slskd,
 библиотека и воспроизведение через Navidrome). Работает в паре с Lua-плагином
-**`soulbeet-navidrome`** (≥ 1.0.0): Soulbeet-плагин — «мозг» (заказ и загрузка
+**`soulbeet-navidrome`** (≥ 1.2.0): Soulbeet-плагин — «мозг» (заказ и загрузка
 музыки, moods, статус, импорт плейлистов, умный плейлист, привязка голосов к
 аккаунтам, выдача Subsonic-кредов и волны), `soulbeet-navidrome` — плеер
 (воспроизведение, очереди, обложки, поиск по библиотеке).
@@ -45,15 +45,18 @@ Rust-плагин для голосового доступа к **Soulbeet** (So
 
 ## Требования
 
-- Ядро **YaJarvis ≥ 0.11.9 на всех станциях** (`dialog.speaker`, event-рассылка).
+- Ядро **YaJarvis ≥ 0.11.10 на всех станциях** (SDK v0.11.10, `dialog.speaker`,
+  event-рассылка).
 - Soulbeet с slskd и Navidrome; для мультиаккаунта — household-пользователи
   в Soulbeet.
-- Плагин-плеер **`soulbeet-navidrome` ≥ 1.0.0** (Lua; инструменты `play_ids` /
+- Плагин-плеер **`soulbeet-navidrome` ≥ 1.2.0** (Lua; инструменты `play_ids` /
   `enqueue_ids` / `state` / `creds_update`, воспроизведение и волна).
-- Манифест: `kind: "rust"`, `api: 2`, `min_core: "0.11.9"`, `provides:
+- Манифест: `kind: "rust"`, `api: 2`, `types: ["music", "tools"]`,
+  `min_core: "0.11.10"`, `depends: ["soulbeet-navidrome"]`, `provides:
   ["tools", "events"]`, `permissions: ["tools", "events", "plugins", "say"]` —
   инструменты, событие `dialog.speaker`, вызов инструментов `navidrome`,
-  голосовые уведомления.
+  голосовые уведомления. Живая страница (`page_render`) отдаёт `tone` и
+  `refresh_s: 30` (0.11.10).
 
 ## Установка и обновление
 
